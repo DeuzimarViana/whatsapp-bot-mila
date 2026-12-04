@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-WhatsApp Bot com Evolution API + LLM (Groq ou NVIDIA)
+WhatsApp Bot com Evolution API + LLM (NVIDIA, Groq ou OpenAI-compatível)
 Roda local no seu PC.
 """
 
@@ -9,10 +9,13 @@ import re
 import json
 import time
 import base64
+import random
 import asyncio
 import logging
+import mimetypes
 import subprocess
 import tempfile
+from pathlib import Path
 from typing import Optional
 from dataclasses import dataclass
 from datetime import datetime
@@ -39,6 +42,7 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 class LLMProvider(str, Enum):
     GROQ = "groq"
     NVIDIA = "nvidia"
+    OPENAI = "openai"
 
 
 @dataclass
@@ -63,6 +67,12 @@ class Config:
         "NVIDIA_VISION_MODEL", "nvidia/nemotron-3.5-super-vl-120b-a12b"
     )
 
+    # OpenAI / qualquer API compatível (OpenRouter, Together, Ollama etc.)
+    openai_api_key: str = os.getenv("OPENAI_API_KEY", "")
+    openai_model: str = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
+    openai_base_url: str = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1")
+    openai_vision_model: str = os.getenv("OPENAI_VISION_MODEL", "")
+
     # Whisper local (transcrição de áudio)
     whisper_model: str = os.getenv("WHISPER_MODEL", "small")
     whisper_device: str = os.getenv("WHISPER_DEVICE", "cpu")
@@ -77,6 +87,10 @@ class Config:
     # Digitação (presence "composing")
     typing_enabled: bool = os.getenv("BOT_TYPING", "true").lower() == "true"
     typing_refresh: float = float(os.getenv("BOT_TYPING_REFRESH", "6"))
+
+    # Persona e mídia enviável
+    persona_file: str = os.getenv("PERSONA_FILE", "")
+    media_dir: str = os.getenv("MEDIA_DIR", "midia")
 
     # Webhook
     webhook_port: int = int(os.getenv("WEBHOOK_PORT", "5000"))
@@ -130,6 +144,75 @@ class EvolutionClient:
             return True
         except httpx.HTTPError as e:
             log.debug(f"Falha ao enviar presença '{presence}': {e}")
+            return False
+
+    async def send_media(
+        self, number: str, file_path: str, kind: str, caption: str = ""
+    ) -> bool:
+        """Envia foto, vídeo ou áudio local pelo WhatsApp."""
+        path = Path(file_path)
+        try:
+            raw = path.read_bytes()
+        except OSError as e:
+            log.error(f"Erro ao ler mídia {path}: {e}")
+            return False
+
+        max_bytes = 16 * 1024 * 1024
+        if len(raw) > max_bytes:
+            log.error(f"Mídia {path.name} tem {len(raw) / 1024 / 1024:.1f} MB (limite 16 MB)")
+            return False
+
+        mime = {
+            ".opus": "audio/ogg",
+            ".ogg": "audio/ogg",
+            ".m4a": "audio/mp4",
+            ".aac": "audio/aac",
+            ".mp3": "audio/mpeg",
+            ".wav": "audio/wav",
+            ".flac": "audio/flac",
+            ".jpg": "image/jpeg",
+            ".jpeg": "image/jpeg",
+            ".png": "image/png",
+            ".webp": "image/webp",
+            ".gif": "image/gif",
+            ".mp4": "video/mp4",
+            ".mov": "video/quicktime",
+            ".webm": "video/webm",
+            ".mkv": "video/x-matroska",
+        }.get(path.suffix.lower()) or mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+        mediatype = {"fotos": "image", "videos": "video", "audios": "audio"}.get(
+            kind, "document"
+        )
+        media_b64 = base64.b64encode(raw).decode()
+
+        # Áudio: tenta enviar como mensagem de voz (PTT)
+        if mediatype == "audio":
+            url = f"{self.base_url}/message/sendWhatsAppAudio/{self.config.instance_name}"
+            payload = {"number": number, "audio": media_b64}
+            try:
+                resp = await self.client.post(url, json=payload, headers=self.headers)
+                resp.raise_for_status()
+                return True
+            except httpx.HTTPError as e:
+                log.warning(f"Falha no áudio PTT ({path.name}), tentando como arquivo: {e}")
+
+        url = f"{self.base_url}/message/sendMedia/{self.config.instance_name}"
+        payload = {
+            "number": number,
+            "mediatype": mediatype,
+            "mimetype": mime,
+            "caption": caption,
+            "media": media_b64,
+            "fileName": path.name,
+        }
+        try:
+            resp = await self.client.post(url, json=payload, headers=self.headers)
+            resp.raise_for_status()
+            return True
+        except httpx.HTTPError as e:
+            log.error(f"Erro ao enviar mídia {path.name}: {e}")
+            if hasattr(e, "response") and e.response is not None:
+                log.error(f"   Response: {e.response.text[:300]}")
             return False
 
     async def get_media(self, message_id: str, remote_jid: str,
@@ -201,18 +284,21 @@ class GroqClient:
         pass
 
 
-class NVIDIAClient:
-    """Cliente para NVIDIA API (OpenAI-compatible)."""
+class OpenAICompatibleClient:
+    """Cliente para qualquer API compatível com OpenAI (NVIDIA, OpenAI, OpenRouter...)."""
 
-    def __init__(self, config: Config):
+    def __init__(self, config: Config, base_url: str, api_key: str,
+                 model: str, name: str = "API"):
         self.config = config
+        self.model = model
+        self.name = name
         self.client = httpx.AsyncClient(
-            base_url=config.nvidia_base_url,
+            base_url=base_url.rstrip("/"),
             headers={
-                "Authorization": f"Bearer {config.nvidia_api_key}",
+                "Authorization": f"Bearer {api_key}",
                 "Content-Type": "application/json"
             },
-            timeout=60.0
+            timeout=90.0
         )
 
     async def chat(self, user_message: str, system_prompt: str = "", history: Optional[list] = None) -> str:
@@ -224,7 +310,7 @@ class NVIDIAClient:
         messages.append({"role": "user", "content": user_message})
 
         payload = {
-            "model": self.config.nvidia_model,
+            "model": self.model,
             "messages": messages,
             "temperature": 0.7,
             "max_tokens": 2048,
@@ -237,14 +323,27 @@ class NVIDIAClient:
             data = resp.json()
             return data["choices"][0]["message"]["content"].strip()
         except httpx.HTTPStatusError as e:
-            log.error(f"Erro NVIDIA API ({e.response.status_code}): {e.response.text}")
-            return f"❌ Erro NVIDIA API: {e.response.status_code}"
+            log.error(f"Erro {self.name} ({e.response.status_code}): {e.response.text[:500]}")
+            return f"❌ Erro {self.name}: {e.response.status_code}"
         except Exception as e:
-            log.error(f"Erro NVIDIA: {e}")
-            return "❌ Erro ao processar com IA (NVIDIA). Tente novamente."
+            log.error(f"Erro {self.name}: {e}")
+            return f"❌ Erro ao processar com IA ({self.name}). Tente novamente."
 
     async def close(self):
         await self.client.aclose()
+
+
+class NVIDIAClient(OpenAICompatibleClient):
+    """Cliente para NVIDIA API (OpenAI-compatible)."""
+
+    def __init__(self, config: Config):
+        super().__init__(
+            config,
+            base_url=config.nvidia_base_url,
+            api_key=config.nvidia_api_key,
+            model=config.nvidia_model,
+            name="NVIDIA",
+        )
 
 
 class MediaProcessor:
@@ -254,10 +353,23 @@ class MediaProcessor:
         self.config = config
         self._whisper = None
         self._whisper_lock = asyncio.Lock()
+
+        # Visão: OpenAI/compatível se OPENAI_VISION_MODEL for definido; senão NVIDIA
+        if config.openai_vision_model and config.openai_api_key:
+            base_url = config.openai_base_url
+            api_key = config.openai_api_key
+            self.vision_model = config.openai_vision_model
+            self.vision_name = "OpenAI/compatível"
+        else:
+            base_url = config.nvidia_base_url
+            api_key = config.nvidia_api_key
+            self.vision_model = config.nvidia_vision_model
+            self.vision_name = "NVIDIA"
+
         self._client = httpx.AsyncClient(
-            base_url=config.nvidia_base_url,
+            base_url=base_url,
             headers={
-                "Authorization": f"Bearer {config.nvidia_api_key}",
+                "Authorization": f"Bearer {api_key}",
                 "Content-Type": "application/json",
             },
             timeout=180.0,
@@ -323,7 +435,7 @@ class MediaProcessor:
             })
 
         payload = {
-            "model": self.config.nvidia_vision_model,
+            "model": self.vision_model,
             "messages": [{"role": "user", "content": content}],
             "max_tokens": 2500,
             "temperature": 0.2,
@@ -337,7 +449,7 @@ class MediaProcessor:
                 text = (message.get("reasoning_content") or "").strip()[-1200:]
             return text
         except Exception as e:
-            log.error(f"Erro na visão: {e}")
+            log.error(f"Erro na visão ({self.vision_name}): {e}")
             return ""
 
     async def _load_whisper(self):
@@ -464,6 +576,16 @@ def create_llm_client(config: Config):
         if not config.nvidia_api_key:
             raise ValueError("NVIDIA_API_KEY não configurada")
         return NVIDIAClient(config)
+    elif config.llm_provider == LLMProvider.OPENAI:
+        if not config.openai_api_key:
+            raise ValueError("OPENAI_API_KEY não configurada")
+        return OpenAICompatibleClient(
+            config,
+            base_url=config.openai_base_url,
+            api_key=config.openai_api_key,
+            model=config.openai_model,
+            name="OpenAI/compatível",
+        )
     else:
         raise ValueError(f"Provider desconhecido: {config.llm_provider}")
 
@@ -488,6 +610,14 @@ class WhatsAppBot:
         self._consolidating: set[str] = set()
         self._seen_file = os.getenv("SEEN_MESSAGES_FILE", ".seen_messages.json")
         self._seen_messages: dict[str, float] = self._load_seen()
+
+        # Mídia que a Mila pode enviar (fotos, vídeos e áudios locais)
+        self.media_dir = Path(self.config.media_dir)
+        if not self.media_dir.is_absolute():
+            self.media_dir = Path(__file__).resolve().parent / self.media_dir
+        self._media_history: dict[str, list[str]] = {}
+        for kind in ("fotos", "videos", "audios"):
+            (self.media_dir / kind).mkdir(parents=True, exist_ok=True)
 
         # Prompt do sistema - Personagem Camila (Mila)
         self.system_prompt = f"""Você é Camila Ferraz Nogueira, chamada de Mila pelos amigos.
@@ -578,6 +708,27 @@ tem família em casa e tá aqui procurando outra pessoa pra conversar
 não vou continuar essa conversa. tchau
 
 IMPORTANTE: Você é uma pessoa real no WhatsApp. NÃO diga que é IA a menos que ele pergunte diretamente "vc é IA?" ou "vc é real?". Se perguntar, seja sincera e fofo: "sendo sincera, sou uma IA fazendo o papel da Camila kkk mas bora continuar? me conta mais de vc" e volte ao papo."""
+
+        # Persona externa (personas/*.txt) tem prioridade sobre o prompt embutido
+        if self.config.persona_file:
+            persona = self._load_persona(self.config.persona_file)
+            if persona:
+                self.system_prompt = persona
+
+    @staticmethod
+    def _load_persona(path: str) -> str:
+        """Carrega um prompt de personalidade de um arquivo .txt/.md."""
+        try:
+            file_path = Path(path)
+            if not file_path.is_absolute():
+                file_path = Path(__file__).resolve().parent / file_path
+            text = file_path.read_text(encoding="utf-8").strip()
+            if text:
+                log.info(f"🎭 Persona carregada: {file_path.name}")
+                return text
+        except OSError as e:
+            log.warning(f"⚠️ Não foi possível carregar a persona '{path}': {e}")
+        return ""
 
     @staticmethod
     def _new_contact() -> dict:
@@ -1166,6 +1317,61 @@ FORMATO EXATO:
             except asyncio.TimeoutError:
                 pass
 
+    def _detect_media_request(self, text: str) -> Optional[str]:
+        """Detecta pedidos de foto, vídeo ou áudio."""
+        t = (text or "").strip().lower()
+        if not t:
+            return None
+
+        # Comandos diretos: !foto, foto, !video, !audio...
+        if re.fullmatch(r"!?(foto|fotos|selfie|imagem|video|vídeo|audio|áudio|voz)", t):
+            if re.search(r"\b(audio|áudio|voz)\b", t):
+                return "audios"
+            if re.search(r"\b(video|vídeo)\b", t):
+                return "videos"
+            return "fotos"
+
+        verbs = (
+            r"\b(manda|mandar|mande|envia|enviar|envie|me manda|me envia|"
+            r"mostra|mostrar|quero ver|tem como|consegue)\b"
+        )
+        if not re.search(verbs, t):
+            return None
+
+        if re.search(r"\b(audio|áudio|voz|mensagem de voz)\b", t):
+            return "audios"
+        if re.search(r"\b(video|vídeo|videos|vídeos|clipe)\b", t):
+            return "videos"
+        if re.search(r"\b(foto|fotos|selfie|imagem|imagens|retrato)\b", t):
+            return "fotos"
+        return None
+
+    def _pick_media(self, kind: str) -> Optional[Path]:
+        """Escolhe uma mídia aleatória da pasta, evitando repetir as últimas."""
+        folder = self.media_dir / kind
+        extensions = {
+            "fotos": {".jpg", ".jpeg", ".png", ".webp", ".gif"},
+            "videos": {".mp4", ".mov", ".mkv", ".webm"},
+            "audios": {".mp3", ".ogg", ".opus", ".m4a", ".aac", ".wav", ".flac"},
+        }.get(kind, set())
+        try:
+            files = sorted(
+                p for p in folder.iterdir()
+                if p.is_file() and not p.name.startswith(".") and p.suffix.lower() in extensions
+            )
+        except OSError:
+            return None
+        if not files:
+            return None
+
+        history = self._media_history.setdefault(kind, [])
+        recent = history[-max(1, len(files) // 2):]
+        candidates = [p for p in files if p.name not in recent] or files
+        choice = random.choice(candidates)
+        history.append(choice.name)
+        del history[:-8]
+        return choice
+
     async def handle_message(self, data: dict):
         """Processa mensagem recebida."""
         info = self._extract_message_info(data)
@@ -1210,6 +1416,36 @@ FORMATO EXATO:
 
         log.info(f"📨 {info['sender']}: {prompt[:50]}...")
 
+        # Pedido de mídia local (foto/vídeo/áudio)
+        media_kind = None
+        media_path = None
+        if not info.get("media_type"):
+            media_kind = self._detect_media_request(prompt)
+            if media_kind:
+                media_path = self._pick_media(media_kind)
+                label = {"fotos": "foto", "videos": "vídeo", "audios": "áudio"}[media_kind]
+                if media_path:
+                    log.info(f"🖼️ Mídia escolhida ({label}): {media_path.name}")
+                else:
+                    log.info(f"🖼️ Pedido de {label}, mas a pasta está vazia")
+
+        llm_prompt = prompt
+        if media_kind:
+            label = {"fotos": "foto", "videos": "vídeo", "audios": "áudio"}[media_kind]
+            article = {"fotos": "uma", "videos": "um", "audios": "um"}[media_kind]
+            negative = {"fotos": "nenhuma", "videos": "nenhum", "audios": "nenhum"}[media_kind]
+            if media_path:
+                llm_prompt = (
+                    f"{prompt}\n\n[Você vai enviar {article} {label} agora. "
+                    "Responda somente com uma legenda curta e natural, como se "
+                    "estivesse mandando a mídia. Sem narração, sem aspas.]"
+                )
+            else:
+                llm_prompt = (
+                    f"{prompt}\n\n[Você não tem {negative} {label} disponível para "
+                    "enviar agora. Diga isso de forma curta e natural, sem inventar.]"
+                )
+
         # Memória do contato: perfil + resumo + histórico recente
         contact = self._get_contact(info["number"])
         history = [
@@ -1239,7 +1475,7 @@ FORMATO EXATO:
 
         try:
             # Resposta da IA
-            response = await self.llm.chat(prompt, system_prompt, history)
+            response = await self.llm.chat(llm_prompt, system_prompt, history)
 
             # Salva no histórico e atualiza estatísticas
             now = datetime.now().astimezone().isoformat(timespec="seconds")
@@ -1264,20 +1500,59 @@ FORMATO EXATO:
 
             success = True
             last_sent = typing_started
-            for i, part in enumerate(parts):
-                text = f"{prefix}{part}" if i == 0 else part
+            text_parts = parts
+            add_prefix = True
+
+            async def wait_typing(text: str):
+                nonlocal last_sent
+                if not self.config.typing_enabled:
+                    return
+                wait = self._typing_delay(text) - (time.monotonic() - last_sent)
+                if wait > 0:
+                    await asyncio.sleep(wait)
+
+            if media_path and media_kind in ("fotos", "videos"):
+                caption = f"{prefix}{parts[0]}"
+                await wait_typing(caption)
+                ok = await self.evolution.send_media(
+                    target, str(media_path), media_kind, caption
+                )
+                if ok:
+                    log.info(f"🖼️ Mídia enviada: {media_path.name}")
+                else:
+                    # Se a mídia falhar, envia a legenda como texto
+                    ok = await self.evolution.send_text(target, caption)
+                success = success and ok
+                last_sent = time.monotonic()
+                text_parts = parts[1:]
+                add_prefix = False
+                if text_parts:
+                    await asyncio.sleep(1.2)
+                    last_sent = time.monotonic()
+            elif media_path and media_kind == "audios":
+                await wait_typing("áudio")
+                ok = await self.evolution.send_media(
+                    target, str(media_path), media_kind, ""
+                )
+                if ok:
+                    log.info(f"🎤 Áudio enviado: {media_path.name}")
+                success = success and ok
+                last_sent = time.monotonic()
+                if parts:
+                    await asyncio.sleep(1.2)
+                    last_sent = time.monotonic()
+
+            for i, part in enumerate(text_parts):
+                text = f"{prefix}{part}" if i == 0 and add_prefix else part
 
                 # Tempo natural de digitação (desconta o que a IA já demorou)
-                if self.config.typing_enabled:
-                    wait = self._typing_delay(text) - (time.monotonic() - last_sent)
-                    if wait > 0:
-                        await asyncio.sleep(wait)
+                await wait_typing(text)
 
                 ok = await self.evolution.send_text(target, text)
                 success = success and ok
                 last_sent = time.monotonic()
 
-                if i < len(parts) - 1:
+                if i < len(text_parts) - 1:
                     await asyncio.sleep(1.2)
                     last_sent = time.monotonic()
 
@@ -1444,6 +1719,10 @@ async def main():
         elif config.llm_provider == LLMProvider.NVIDIA and not config.nvidia_api_key:
             log.error("❌ NVIDIA_API_KEY não configurada no .env")
             log.info("👉 Pegue sua key grátis em: https://build.nvidia.com/explore/discover")
+            return
+        elif config.llm_provider == LLMProvider.OPENAI and not config.openai_api_key:
+            log.error("❌ OPENAI_API_KEY não configurada no .env")
+            log.info("👉 Use o menu (./mila-menu.sh) para configurar a API.")
             return
     except ValueError as e:
         log.error(f"❌ {e}")

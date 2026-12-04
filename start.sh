@@ -28,8 +28,9 @@ if [ ! -f .env ]; then
     cp .env.example .env
     echo ""
     echo "📝 EDITE o arquivo .env e configure:"
-    echo "   1. LLM_PROVIDER=groq ou nvidia"
-    echo "   2. A API key correspondente (GROQ_API_KEY ou NVIDIA_API_KEY)"
+    echo "   1. LLM_PROVIDER=groq, nvidia ou openai"
+    echo "   2. A API key correspondente"
+    echo "   ou use o menu interativo: ./mila-menu.sh"
     echo "   nano .env"
     echo ""
     echo "👉 Groq key:  https://console.groq.com/keys"
@@ -60,8 +61,16 @@ elif [ "$LLM_PROVIDER" = "nvidia" ]; then
         exit 1
     fi
     echo "📦 Modelo: ${NVIDIA_MODEL:-nvidia/nemotron-3-ultra-550b-a55b}"
+elif [ "$LLM_PROVIDER" = "openai" ]; then
+    if [ -z "$OPENAI_API_KEY" ] || [ "$OPENAI_API_KEY" = "sua_openai_api_key_aqui" ]; then
+        echo "❌ OPENAI_API_KEY não configurada no .env"
+        echo "👉 Edite o .env ou use ./mila-menu.sh (opção 1)"
+        exit 1
+    fi
+    echo "📦 Modelo: ${OPENAI_MODEL:-gpt-4o-mini}"
+    echo "🔗 Base URL: ${OPENAI_BASE_URL:-https://api.openai.com/v1}"
 else
-    echo "❌ LLM_PROVIDER inválido: $LLM_PROVIDER (use 'groq' ou 'nvidia')"
+    echo "❌ LLM_PROVIDER inválido: $LLM_PROVIDER (use 'groq', 'nvidia' ou 'openai')"
     exit 1
 fi
 

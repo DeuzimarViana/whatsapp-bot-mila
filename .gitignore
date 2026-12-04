@@ -25,6 +25,15 @@ __pycache__/
 /tmp/
 *.tmp
 
+# Mídia enviável (conteúdo privado)
+midia/fotos/*
+midia/videos/*
+midia/audios/*
+!midia/fotos/.gitkeep
+!midia/videos/.gitkeep
+!midia/audios/.gitkeep
+backups/
+
 # Editores e sistema
 .vscode/
 .idea/

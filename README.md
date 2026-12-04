@@ -2,7 +2,7 @@
 
 > Repositório: https://github.com/DeuzimarViana/whatsapp-bot-mila
 
-Bot de WhatsApp rodando **localmente** com a persona **Mila**, memória de longo prazo e compreensão de fotos, vídeos, áudios e documentos.
+Bot de WhatsApp rodando **localmente** com a persona **Mila**, memória de longo prazo, compreensão de fotos, vídeos, áudios e documentos — e um menu interativo para configurar tudo.
 
 > Testado em Linux Mint com Docker, Evolution API 2.3.8 e NVIDIA API.
 
@@ -13,14 +13,17 @@ Bot de WhatsApp rodando **localmente** com a persona **Mila**, memória de longo
 - 💬 **Conversa no privado sem gatilho** — qualquer mensagem recebe resposta.
 - 👥 **Grupos** — responde apenas com `!mila` ou menção `@Mila` (ou ignora, se configurado).
 - 🎭 **Persona Mila** — conversa casual, curta e humana, com limites de segurança.
+- 🧩 **Personalidades externas** — crie/ative prompts próprios em `personas/*.txt`.
 - 🧠 **Memória de longo prazo** — perfil do contato, resumo das conversas antigas e histórico recente.
-- 📷 **Fotos e figurinhas** — descritas por um modelo de visão (NVIDIA VLM).
+- 📷 **Fotos e figurinhas** — descritas por um modelo de visão (NVIDIA VLM ou OpenAI).
 - 🎤 **Áudios e mensagens de voz** — transcritos localmente com Whisper (português).
 - 🎬 **Vídeos** — quadros extraídos + áudio transcrito para a IA entender o conteúdo.
 - 📄 **Documentos** — leitura de PDF, TXT, CSV, JSON e imagens enviadas como arquivo.
+- 📤 **Mídia de saída** — a Mila envia fotos, vídeos e áudios locais pelo WhatsApp.
 - 👁️ **Visualização única** — desembrulha mídia `viewOnce` antes de processar.
 - ✂️ **Respostas divididas** — a persona pode enviar várias mensagens usando `---`.
 - ⌨️ **"Digitando..." realista** — o WhatsApp mostra a Mila digitando enquanto a resposta é preparada.
+- 🎛️ **Menu de configuração** — APIs, modelos, personas, mídia e reset com banner interativo.
 - 🐳 **Tudo local** — Evolution API, Postgres e Redis via Docker Compose.
 
 ---
@@ -33,12 +36,12 @@ WhatsApp
    ▼
 Evolution API (Docker)  ──webhook──▶  bot.py (Python/aiohttp)
    │                                      │
-   │                                      ├── NVIDIA LLM (texto/persona)
-   │                                      ├── NVIDIA VLM (visão)
+   │                                      ├── LLM (NVIDIA, Groq ou OpenAI-compatível)
+   │                                      ├── VLM (visão)
    │                                      └── Whisper local (áudio)
    ▼                                      │
 Postgres + Redis                          ▼
-                                   memória em memory.json
+                              memória (memory.json) + mídia (midia/)
 ```
 
 O bot descobre automaticamente o gateway da rede Docker para registrar o webhook
@@ -54,7 +57,7 @@ O bot descobre automaticamente o gateway da rede Docker para registrar o webhook
 - `ffmpeg` / `ffprobe`
 - `pdftotext` (pacote `poppler-utils`)
 - `jq` e `curl`
-- Chave da NVIDIA (ou Groq, opcional)
+- Chave da NVIDIA (ou Groq/OpenAI-compatível, opcional)
 - ~2 GB livres em disco (o modelo Whisper `small` é baixado na primeira vez)
 
 Instalação dos utilitários no Ubuntu/Mint:
@@ -74,12 +77,14 @@ sudo apt install -y docker.io docker-compose-plugin python3 python3-venv \
 git clone https://github.com/DeuzimarViana/whatsapp-bot-mila.git whatsapp-bot
 cd whatsapp-bot
 
-# 2. Configure
-cp .env.example .env
-nano .env   # preencha NVIDIA_API_KEY e EVOLUTION_API_KEY
+# 2. Dê permissão aos scripts
+chmod +x start.sh stop.sh mila-menu.sh
 
-# 3. Dê permissão aos scripts
-chmod +x start.sh stop.sh
+# 3. Configure (recomendado: menu interativo)
+cp .env.example .env
+./mila-menu.sh        # APIs, modelos, persona e mídia
+
+# ou edite direto: nano .env
 
 # 4. Suba tudo
 ./start.sh
@@ -97,6 +102,37 @@ Na primeira execução:
 
 ---
 
+## 🎛️ Menu de configuração
+
+O script `mila-menu.sh` abre um menu numérico com banner e status do bot:
+
+```bash
+./mila-menu.sh
+```
+
+Opções principais:
+
+| Opção | O que faz |
+|---|---|
+| **1 · APIs e provedores** | Configura NVIDIA, Groq ou qualquer API compatível com OpenAI (OpenRouter, DeepSeek, Together, Ollama...), testa a conexão e troca a chave/modelo. |
+| **2 · Modelos de IA** | Altera modelo de texto, visão NVIDIA, visão OpenAI e Whisper. |
+| **3 · Personalidades** | Ativa a Mila padrão, cria/edita/exclui prompts em `personas/` e reinicia o bot. |
+| **4 · Mídia** | Lista, importa e limpa fotos/vídeos/áudios da pasta `midia/`. |
+| **5 · Status detalhado** | Mostra provider, modelos, persona, memória, mídia e containers. |
+| **6 · Resetar dados** | Zera conversas, mensagens vistas, mídias ou o `.env` — sempre com backup em `backups/`. |
+| **7 · Reiniciar bot** | Para e sobe o bot novamente em background. |
+
+O menu altera apenas o `.env` e arquivos locais; nenhuma chave é enviada para fora.
+Todo salvamento do `.env` gera um backup em `backups/`.
+
+### Personalidades
+
+Cada arquivo `.txt` ou `.md` em `personas/` é um prompt completo. A opção **3**
+cria um template, abre o editor e grava `PERSONA_FILE=personas/arquivo.txt` no `.env`.
+Com `PERSONA_FILE` vazio, a Mila embutida no `bot.py` é usada.
+
+---
+
 ## ⚙️ Configuração principal (`.env`)
 
 | Variável | Padrão | Descrição |
@@ -104,15 +140,23 @@ Na primeira execução:
 | `EVOLUTION_API_KEY` | — | Chave de autenticação da Evolution API. Use uma forte. |
 | `EVOLUTION_SERVER_URL` | `http://localhost:8080` | URL local da Evolution API. |
 | `EVOLUTION_INSTANCE_NAME` | `mila` | Nome da instância do WhatsApp. |
-| `LLM_PROVIDER` | `nvidia` | `nvidia` ou `groq`. |
+| `LLM_PROVIDER` | `nvidia` | `nvidia`, `groq` ou `openai` (API compatível). |
 | `NVIDIA_API_KEY` | — | Chave `nvapi-...`. |
 | `NVIDIA_MODEL` | `nvidia/nemotron-3-ultra-550b-a55b` | Modelo de texto/persona. |
 | `NVIDIA_VISION_MODEL` | `nvidia/nemotron-3.5-super-vl-120b-a12b` | Modelo de visão. |
+| `GROQ_API_KEY` | vazio | Chave Groq (opcional). |
+| `GROQ_MODEL` | `llama-3.1-70b-versatile` | Modelo Groq (opcional). |
+| `OPENAI_API_KEY` | vazio | Chave OpenAI ou de API compatível. |
+| `OPENAI_BASE_URL` | `https://api.openai.com/v1` | URL da API compatível. |
+| `OPENAI_MODEL` | `gpt-4o-mini` | Modelo de texto da API compatível. |
+| `OPENAI_VISION_MODEL` | vazio | Modelo de visão opcional; vazio usa NVIDIA. |
 | `BOT_NAME` | `Mila` | Nome usado em menções. |
 | `BOT_TRIGGER` | `!mila` | Gatilho para grupos/comandos. |
 | `BOT_IGNORE_GROUPS` | `true` | Ignora grupos por completo. |
 | `BOT_TYPING` | `true` | Mostra "digitando..." no WhatsApp. |
 | `BOT_TYPING_REFRESH` | `6` | Segundos entre cada renovação do "digitando...". |
+| `PERSONA_FILE` | vazio | Prompt de personalidade externo (`personas/*.txt`). |
+| `MEDIA_DIR` | `midia` | Pasta com fotos/vídeos/áudios que ela pode enviar. |
 | `WEBHOOK_PORT` | `5000` | Porta local do webhook. |
 | `WEBHOOK_URL` | vazio | Força uma URL de webhook específica. |
 | `MEMORY_FILE` | `memory.json` | Arquivo da memória. |
@@ -137,6 +181,13 @@ curl -s https://integrate.api.nvidia.com/v1/models \
 
 Use um modelo de texto para `NVIDIA_MODEL` e um modelo de visão (com `vl` no nome)
 para `NVIDIA_VISION_MODEL`.
+
+### APIs compatíveis com OpenAI
+
+Para OpenAI, OpenRouter, DeepSeek, Together, Ollama e similares, escolha
+`LLM_PROVIDER=openai` e configure `OPENAI_API_KEY`, `OPENAI_BASE_URL` (terminando
+em `/v1`) e `OPENAI_MODEL`. A visão pode continuar na NVIDIA ou usar
+`OPENAI_VISION_MODEL`. O menu faz isso e testa a conexão automaticamente.
 
 ---
 
@@ -199,9 +250,42 @@ O primeiro áudio após iniciar o bot pode demorar alguns segundos, pois o model
 
 ---
 
+## 📤 Mídia que a Mila envia
+
+Coloque arquivos em `midia/`:
+
+```text
+midia/
+├── fotos/    jpg, jpeg, png, webp, gif
+├── videos/   mp4, mov, mkv, webm
+└── audios/   mp3, ogg, opus, m4a, aac, wav, flac
+```
+
+No WhatsApp, peça de forma natural ou use os comandos:
+
+| Pedido | Exemplo |
+|---|---|
+| Foto | `!foto` · "me manda uma foto" · "manda uma selfie" |
+| Vídeo | `!video` · "manda um vídeo" |
+| Áudio | `!audio` · "me manda um áudio" |
+
+Em grupos, use o gatilho: `!mila foto`, `!mila video`, `!mila audio`.
+
+A Mila escolhe um arquivo aleatório (evitando repetir os últimos), usa a persona para
+escrever uma legenda curta e envia. Limite: **16 MB por arquivo**. Áudios são enviados
+como mensagem de voz quando possível.
+
+Para importar do computador sem mexer em pastas, use `./mila-menu.sh` → **4 · Mídia**.
+O conteúdo de `midia/` fica fora do Git; apenas a estrutura e o README são versionados.
+
+---
+
 ## 🛠️ Comandos úteis
 
 ```bash
+# Menu de configuração (APIs, modelos, personas, mídia, reset)
+./mila-menu.sh
+
 # Iniciar bot + containers
 ./start.sh
 
@@ -238,15 +322,23 @@ curl -s -H "apikey: $EVOLUTION_API_KEY" \
 ```text
 whatsapp-bot/
 ├── bot.py               # Bot: webhook, persona, memória, mídia e LLM
+├── mila_menu.py         # Menu interativo de configuração
+├── mila-menu.sh         # Atalho para o menu
 ├── docker-compose.yml   # Evolution API + Postgres + Redis
 ├── requirements.txt     # Dependências Python
 ├── start.sh             # Sobe containers, instala deps e inicia o bot
 ├── stop.sh              # Para o bot e os containers
 ├── .env.example         # Template de configuração (sem segredos)
-├── .gitignore           # Protege .env, memory.json e venv
+├── .gitignore           # Protege .env, memory.json, mídia e venv
 ├── README.md
+├── personas/            # Prompts de personalidade (versionados)
+├── midia/               # Fotos/vídeos/áudios para enviar
+│   ├── fotos/
+│   ├── videos/
+│   └── audios/
 ├── memory.json          # Gerado em runtime (NÃO comitado)
 ├── .seen_messages.json  # Controle de duplicatas (NÃO comitado)
+├── backups/             # Backups do menu (NÃO comitado)
 └── venv/                # Criado automaticamente (NÃO comitado)
 ```
 
@@ -263,7 +355,12 @@ whatsapp-bot/
 | WhatsApp desconectado | Abra `http://localhost:8080/manager`, escaneie o QR e confira o estado `open`. |
 | Áudio demora / erro no Whisper | O modelo é baixado na primeira execução. Verifique rede e espaço em disco. Para mais velocidade, use `WHISPER_MODEL=base`. |
 | Vídeo muito grande | O download e o `ffmpeg` podem demorar. Prefira vídeos curtos; o bot usa até 3 quadros. |
-| Memória estranha ou antiga | Pare o bot e remova `memory.json` para recomeçar. |
+| Memória estranha ou antiga | Use `./mila-menu.sh` → 6 → 1 (zera com backup) ou remova `memory.json`. |
+| A Mila diz que não tem foto | A pasta `midia/fotos` está vazia ou o formato não é aceito. Importe pelo menu (opção 4). |
+| Mídia não envia | Arquivo maior que 16 MB ou formato fora da lista. Veja o log do bot. |
+| Persona não mudou | Confira `PERSONA_FILE` no `.env` e reinicie o bot (menu → 7). |
+| API compatível retorna 404 | A `OPENAI_BASE_URL` deve terminar em `/v1` e o `OPENAI_MODEL` deve ser um ID válido do provedor. |
+| Áudio vira arquivo em vez de voz | O formato/áudio não foi aceito como PTT; o bot tenta enviar como mídia normal. Prefira `.ogg`/`.opus`. |
 | `GROQ_API_KEY` vazia | Use `LLM_PROVIDER=nvidia` ou configure uma chave Groq válida. |
 | Container `db` unhealthy | Veja `docker compose logs db`; se mudou a senha, recrie o volume com `docker compose down -v`. |
 
@@ -286,6 +383,7 @@ Se o segundo falhar, o problema é rede/firewall, não o bot.
 
 - `.env` contém chaves de API e **nunca** deve ser comitado.
 - `memory.json` contém conversas reais e também está no `.gitignore`.
+- `midia/` e `backups/` podem conter arquivos pessoais e estão no `.gitignore`.
 - Se uma chave vazar, revogue e gere outra imediatamente.
 - Use uma `EVOLUTION_API_KEY` forte; a padrão serve apenas para testes locais.
 - Automatizar o WhatsApp pode violar os termos de uso. Use com responsabilidade,
@@ -297,6 +395,6 @@ Se o segundo falhar, o problema é rede/firewall, não o bot.
 ## 📌 Status
 
 - Evolution API: `2.3.8`
-- Modelo de texto: `nvidia/nemotron-3-ultra-550b-a55b`
-- Modelo de visão: `nvidia/nemotron-3.5-super-vl-120b-a12b`
+- Modelo de texto: configurável no menu (`NVIDIA`, `Groq` ou OpenAI-compatível)
+- Modelo de visão: `nvidia/nemotron-3.5-super-vl-120b-a12b` (ou OpenAI)
 - Transcrição: `faster-whisper` (`small`, CPU, int8)
