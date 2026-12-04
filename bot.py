@@ -1214,7 +1214,11 @@ FORMATO EXATO:
             return
 
         prefix = f"@{info['sender']} " if info["is_group"] else ""
-        target = info["remote_jid"] if info["remote_jid"].endswith("@lid") else info["number"]
+        # Grupos e contatos @lid precisam do JID completo; privado comum usa o número
+        if info["is_group"] or info["remote_jid"].endswith("@lid"):
+            target = info["remote_jid"]
+        else:
+            target = info["number"]
         success = True
         for i, part in enumerate(parts):
             text = f"{prefix}{part}" if i == 0 else part

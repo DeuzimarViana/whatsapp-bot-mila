@@ -241,6 +241,7 @@ whatsapp-bot/
 ├── .gitignore           # Protege .env, memory.json e venv
 ├── README.md
 ├── memory.json          # Gerado em runtime (NÃO comitado)
+├── .seen_messages.json  # Controle de duplicatas (NÃO comitado)
 └── venv/                # Criado automaticamente (NÃO comitado)
 ```
 
