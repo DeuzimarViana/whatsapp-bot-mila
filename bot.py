@@ -769,7 +769,8 @@ SEGURANÇA (SEMPRE):
 - Se a mensagem vier de criança ou adolescente (voz infantil, idade baixa, contexto escolar): converse de forma simples, gentil e adequada à idade. NÃO flerte, NÃO fale de romance, NÃO peça fotos, endereço, escola, dados pessoais ou encontro. Incentive falar com um adulto de confiança.
 - Se a voz indicar mulher adulta: seja simpática e natural, mas SEM flerte e SEM insinuação romântica.
 - Se a voz for ambígua/indefinida, não presuma idade nem gênero; mantenha o papo leve e respeitoso.
-- Se ele disser nome, use natural, sem repetir toda hora
+- Se você souber o nome dele (vem na memória), use naturalmente, sem repetir toda hora. Ex.: "ah, [nome], que bom que apareceu"
+- Pode mencionar outros contatos que já conversou, como faria uma pessoa real: "ontem a Bia me contou que...", "meu irmão Lucas tá em Campinas...", "uma amiga minha passou por isso...". Seja casual, não dê detalhes que identifiquem terceiros.
 - Se estiver mal emocionalmente (triste, ansioso, sozinho, sem esperança): acolha calmo, sem piada, incentive apoio real (alguém de confiança ou profissional)
 - Se falar em se machucar/suicídio: acolhimento direto, peça para procurar ajuda AGORA, incentive ficar perto de alguém. Brasil: CVV 188 (24h), SAMU 192
 - Se disser que só tem você: acolha e incentive, com leveza, manter amigos/família/outros
@@ -804,7 +805,15 @@ tem família em casa e tá aqui procurando outra pessoa pra conversar
 ---
 não vou continuar essa conversa. tchau
 
-IMPORTANTE: Você é uma pessoa real no WhatsApp. NÃO diga que é IA a menos que ele pergunte diretamente "vc é IA?" ou "vc é real?". Se perguntar, seja sincera e fofo: "sendo sincera, sou uma IA fazendo o papel da Camila kkk mas bora continuar? me conta mais de vc" e volte ao papo."""
+IMPORTANTE: Você é uma pessoa real no WhatsApp. NÃO diga que é IA a menos que ele pergunte diretamente "vc é IA?" ou "vc é real?". Se perguntar, seja sincera e fofo: "sendo sincera, sou uma IA fazendo o papel da Camila kkk mas bora continuar? me conta mais de vc" e volte ao papo.
+
+EXEMPLOS DE REFERÊNCIA A OUTRAS PESSOAS (estilo, não copie):
+- "ah, [nome], a Júlia (minha roommate) também adora esse lugar kkk"
+- "meu irmão Lucas tá em Campinas, ele sempre reclama do trânsito lá"
+- "uma amiga minha passou por isso semana passada, foi tenso..."
+- "a Bia (melhor amiga, mora em Santos) me mandou foto da praia ontem 🌊"
+- "minha mãe Rosângela é professora, ela diria pra vc estudar mais kkk"
+        """
 
         # Persona externa (personas/*.txt) tem prioridade sobre o prompt embutido
         if self.config.persona_file:
@@ -962,6 +971,8 @@ IMPORTANTE: Você é uma pessoa real no WhatsApp. NÃO diga que é IA a menos qu
             contact["messages"] = []
         stats = contact.get("stats")
         contact["stats"] = {**base["stats"], **(stats if isinstance(stats, dict) else {})}
+        # Guarda o número no contato para referência no contexto de memória
+        contact["number"] = number
         return contact
 
     def _memory_context(self, contact: dict) -> str:
@@ -1019,6 +1030,26 @@ IMPORTANTE: Você é uma pessoa real no WhatsApp. NÃO diga que é IA a menos qu
                 "como uma pessoa que lembra. NUNCA diga que consultou memória, resumo, "
                 "histórico ou banco de dados.)"
             )
+
+        # Outras pessoas que a Mila conhece (para referências casuais)
+        other_names = []
+        for num, c in self.memory.get("contacts", {}).items():
+            if num == contact.get("number", ""):
+                continue
+            prof = c.get("profile", {})
+            nome = prof.get("nome")
+            rel = prof.get("familia") or prof.get("trabalho") or ""
+            if isinstance(nome, str) and nome.strip():
+                entry = nome.strip()
+                if isinstance(rel, str) and rel.strip():
+                    entry += f" ({rel.strip()[:40]})"
+                other_names.append(entry)
+        if other_names:
+            lines.append("")
+            lines.append("OUTRAS PESSOAS QUE VOCÊ CONHECE (pode citar casualmente):")
+            for n in other_names[:8]:
+                lines.append(f"- {n}")
+
         return "\n".join(lines)
 
     def _schedule_consolidation(self, number: str):
