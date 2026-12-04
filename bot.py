@@ -1,0 +1,1390 @@
+#!/usr/bin/env python3
+"""
+WhatsApp Bot com Evolution API + LLM (Groq ou NVIDIA)
+Roda local no seu PC.
+"""
+
+import os
+import re
+import json
+import time
+import base64
+import asyncio
+import logging
+import subprocess
+import tempfile
+from typing import Optional
+from dataclasses import dataclass
+from datetime import datetime
+from enum import Enum
+
+import httpx
+from dotenv import load_dotenv
+from groq import AsyncGroq
+
+# Carrega .env
+load_dotenv()
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)-8s | %(message)s",
+    datefmt="%H:%M:%S"
+)
+log = logging.getLogger("whatsapp-bot")
+
+
+class LLMProvider(str, Enum):
+    GROQ = "groq"
+    NVIDIA = "nvidia"
+
+
+@dataclass
+class Config:
+    # Evolution API
+    api_key: str = os.getenv("EVOLUTION_API_KEY", "troque-por-uma-chave-forte")
+    server_url: str = os.getenv("EVOLUTION_SERVER_URL", "http://localhost:8080")
+    instance_name: str = os.getenv("EVOLUTION_INSTANCE_NAME", "meu-bot")
+
+    # LLM Provider
+    llm_provider: LLMProvider = LLMProvider(os.getenv("LLM_PROVIDER", "groq").lower())
+
+    # Groq
+    groq_api_key: str = os.getenv("GROQ_API_KEY", "")
+    groq_model: str = os.getenv("GROQ_MODEL", "llama-3.1-70b-versatile")
+
+    # NVIDIA
+    nvidia_api_key: str = os.getenv("NVIDIA_API_KEY", "")
+    nvidia_model: str = os.getenv("NVIDIA_MODEL", "nvidia/nemotron-3-ultra-550b-a55b")
+    nvidia_base_url: str = os.getenv("NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1")
+    nvidia_vision_model: str = os.getenv(
+        "NVIDIA_VISION_MODEL", "nvidia/nemotron-3.5-super-vl-120b-a12b"
+    )
+
+    # Whisper local (transcrição de áudio)
+    whisper_model: str = os.getenv("WHISPER_MODEL", "small")
+    whisper_device: str = os.getenv("WHISPER_DEVICE", "cpu")
+    whisper_compute: str = os.getenv("WHISPER_COMPUTE_TYPE", "int8")
+    whisper_language: str = os.getenv("WHISPER_LANGUAGE", "pt")
+
+    # Bot
+    bot_name: str = os.getenv("BOT_NAME", "Assistente IA")
+    trigger: str = os.getenv("BOT_TRIGGER", "!ia")
+    ignore_groups: bool = os.getenv("BOT_IGNORE_GROUPS", "false").lower() == "true"
+
+    # Webhook
+    webhook_port: int = int(os.getenv("WEBHOOK_PORT", "5000"))
+    webhook_url: str = os.getenv("WEBHOOK_URL", "")
+    evolution_network: str = os.getenv(
+        "EVOLUTION_NETWORK", "whatsapp-bot_evolution-network"
+    )
+
+
+class EvolutionClient:
+    """Cliente simples para Evolution API v2."""
+
+    def __init__(self, config: Config):
+        self.config = config
+        self.base_url = config.server_url.rstrip("/")
+        self.headers = {
+            "apikey": config.api_key,
+            "Content-Type": "application/json"
+        }
+        self.client = httpx.AsyncClient(timeout=30.0)
+
+    async def send_text(self, number: str, text: str) -> bool:
+        """Envia mensagem de texto."""
+        url = f"{self.base_url}/message/sendText/{self.config.instance_name}"
+        payload = {"number": number, "text": text}
+        try:
+            resp = await self.client.post(url, json=payload, headers=self.headers)
+            resp.raise_for_status()
+            return True
+        except httpx.HTTPError as e:
+            log.error(f"Erro ao enviar msg: {e}")
+            return False
+
+    async def mark_read(self, remote_jid: str, message_id: str) -> bool:
+        """Marca mensagem como lida."""
+        url = f"{self.base_url}/chat/markMessageAsRead/{self.config.instance_name}"
+        payload = {"readMessages": [{"remoteJid": remote_jid, "fromMe": False, "id": message_id}]}
+        try:
+            await self.client.post(url, json=payload, headers=self.headers)
+            return True
+        except httpx.HTTPError:
+            return False
+
+    async def get_media(self, message_id: str, remote_jid: str,
+                        from_me: bool = False) -> Optional[dict]:
+        """Baixa a mídia de uma mensagem (imagem/áudio/vídeo/documento)."""
+        url = f"{self.base_url}/chat/getBase64FromMediaMessage/{self.config.instance_name}"
+        payload = {
+            "message": {
+                "key": {
+                    "id": message_id,
+                    "remoteJid": remote_jid,
+                    "fromMe": from_me,
+                }
+            },
+            "convertToMp4": False,
+        }
+        try:
+            resp = await self.client.post(url, json=payload, headers=self.headers)
+            resp.raise_for_status()
+            data = resp.json()
+            if isinstance(data, dict) and isinstance(data.get("data"), dict):
+                data = data["data"]
+            return data if isinstance(data, dict) else None
+        except httpx.HTTPError as e:
+            log.error(f"Erro ao baixar mídia: {e}")
+            return None
+
+    async def get_instance_state(self) -> str:
+        """Verifica estado da instância."""
+        url = f"{self.base_url}/instance/connectionState/{self.config.instance_name}"
+        try:
+            resp = await self.client.get(url, headers=self.headers)
+            return resp.json().get("instance", {}).get("state", "unknown")
+        except httpx.HTTPError:
+            return "error"
+
+    async def close(self):
+        await self.client.aclose()
+
+
+class GroqClient:
+    """Cliente para Groq API."""
+
+    def __init__(self, config: Config):
+        self.config = config
+        self.client = AsyncGroq(api_key=config.groq_api_key)
+
+    async def chat(self, user_message: str, system_prompt: str = "", history: Optional[list] = None) -> str:
+        messages = []
+        if system_prompt:
+            messages.append({"role": "system", "content": system_prompt})
+        if history:
+            messages.extend(history)
+        messages.append({"role": "user", "content": user_message})
+
+        try:
+            completion = await self.client.chat.completions.create(
+                model=self.config.groq_model,
+                messages=messages,
+                temperature=0.7,
+                max_tokens=2048,
+            )
+            return completion.choices[0].message.content.strip()
+        except Exception as e:
+            log.error(f"Erro Groq: {e}")
+            return "❌ Erro ao processar com IA (Groq). Tente novamente."
+
+    async def close(self):
+        pass
+
+
+class NVIDIAClient:
+    """Cliente para NVIDIA API (OpenAI-compatible)."""
+
+    def __init__(self, config: Config):
+        self.config = config
+        self.client = httpx.AsyncClient(
+            base_url=config.nvidia_base_url,
+            headers={
+                "Authorization": f"Bearer {config.nvidia_api_key}",
+                "Content-Type": "application/json"
+            },
+            timeout=60.0
+        )
+
+    async def chat(self, user_message: str, system_prompt: str = "", history: Optional[list] = None) -> str:
+        messages = []
+        if system_prompt:
+            messages.append({"role": "system", "content": system_prompt})
+        if history:
+            messages.extend(history)
+        messages.append({"role": "user", "content": user_message})
+
+        payload = {
+            "model": self.config.nvidia_model,
+            "messages": messages,
+            "temperature": 0.7,
+            "max_tokens": 2048,
+            "stream": False
+        }
+
+        try:
+            resp = await self.client.post("/chat/completions", json=payload)
+            resp.raise_for_status()
+            data = resp.json()
+            return data["choices"][0]["message"]["content"].strip()
+        except httpx.HTTPStatusError as e:
+            log.error(f"Erro NVIDIA API ({e.response.status_code}): {e.response.text}")
+            return f"❌ Erro NVIDIA API: {e.response.status_code}"
+        except Exception as e:
+            log.error(f"Erro NVIDIA: {e}")
+            return "❌ Erro ao processar com IA (NVIDIA). Tente novamente."
+
+    async def close(self):
+        await self.client.aclose()
+
+
+class MediaProcessor:
+    """Processa mídia recebida: visão (VLM NVIDIA) e áudio (Whisper local)."""
+
+    def __init__(self, config: Config):
+        self.config = config
+        self._whisper = None
+        self._whisper_lock = asyncio.Lock()
+        self._client = httpx.AsyncClient(
+            base_url=config.nvidia_base_url,
+            headers={
+                "Authorization": f"Bearer {config.nvidia_api_key}",
+                "Content-Type": "application/json",
+            },
+            timeout=180.0,
+        )
+
+    async def close(self):
+        await self._client.aclose()
+
+    @staticmethod
+    def _tmp(suffix: str) -> str:
+        tmp_dir = os.getenv("MEDIA_TMP_DIR", "/tmp/opencode")
+        os.makedirs(tmp_dir, exist_ok=True)
+        fd, path = tempfile.mkstemp(dir=tmp_dir, suffix=suffix)
+        os.close(fd)
+        return path
+
+    @staticmethod
+    def _run(cmd: list[str]) -> subprocess.CompletedProcess:
+        return subprocess.run(cmd, capture_output=True, text=True)
+
+    def _prepare_image(self, raw: bytes, suffix: str = ".jpg") -> bytes:
+        """Converte/redimensiona a imagem para JPEG (máx. 1024px)."""
+        src = self._tmp(suffix)
+        dst = self._tmp(".jpg")
+        try:
+            with open(src, "wb") as f:
+                f.write(raw)
+            result = self._run([
+                "ffmpeg", "-hide_banner", "-loglevel", "error", "-i", src,
+                "-vf", "scale='min(1024,iw)':-2", "-frames:v", "1",
+                "-q:v", "3", dst, "-y",
+            ])
+            if result.returncode != 0:
+                log.error(f"ffmpeg imagem: {result.stderr[-300:]}")
+                return raw
+            with open(dst, "rb") as f:
+                return f.read()
+        except Exception as e:
+            log.error(f"Erro ao preparar imagem: {e}")
+            return raw
+        finally:
+            for path in (src, dst):
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+
+    async def describe_images(self, images: list[bytes], prompt: str) -> str:
+        """Descreve uma ou mais imagens usando o modelo de visão."""
+        if not images:
+            return ""
+        prepared = [self._prepare_image(img) for img in images]
+        prepared = [img for img in prepared if img]
+        if not prepared:
+            return ""
+
+        content = [{"type": "text", "text": prompt}]
+        for img in prepared:
+            b64 = base64.b64encode(img).decode()
+            content.append({
+                "type": "image_url",
+                "image_url": {"url": f"data:image/jpeg;base64,{b64}"},
+            })
+
+        payload = {
+            "model": self.config.nvidia_vision_model,
+            "messages": [{"role": "user", "content": content}],
+            "max_tokens": 2500,
+            "temperature": 0.2,
+        }
+        try:
+            resp = await self._client.post("/chat/completions", json=payload)
+            resp.raise_for_status()
+            message = resp.json()["choices"][0]["message"]
+            text = (message.get("content") or "").strip()
+            if not text:
+                text = (message.get("reasoning_content") or "").strip()[-1200:]
+            return text
+        except Exception as e:
+            log.error(f"Erro na visão: {e}")
+            return ""
+
+    async def _load_whisper(self):
+        async with self._whisper_lock:
+            if self._whisper is None:
+                from faster_whisper import WhisperModel
+                log.info(f"🎧 Carregando Whisper ({self.config.whisper_model})...")
+                loop = asyncio.get_running_loop()
+                self._whisper = await loop.run_in_executor(
+                    None,
+                    lambda: WhisperModel(
+                        self.config.whisper_model,
+                        device=self.config.whisper_device,
+                        compute_type=self.config.whisper_compute,
+                    ),
+                )
+                log.info("🎧 Whisper carregado")
+        return self._whisper
+
+    async def transcribe(self, audio: bytes, suffix: str = ".ogg") -> str:
+        """Transcreve áudio/voz localmente com Whisper."""
+        path = self._tmp(suffix)
+        try:
+            with open(path, "wb") as f:
+                f.write(audio)
+            model = await self._load_whisper()
+            language = self.config.whisper_language or None
+
+            def run() -> str:
+                segments, _ = model.transcribe(
+                    path, language=language, beam_size=1, vad_filter=True
+                )
+                return " ".join(s.text.strip() for s in segments).strip()
+
+            return await asyncio.get_running_loop().run_in_executor(None, run)
+        except Exception as e:
+            log.error(f"Erro na transcrição: {e}")
+            return ""
+        finally:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+
+    def _extract_audio(self, video_path: str) -> Optional[bytes]:
+        out = self._tmp(".mp3")
+        try:
+            result = self._run([
+                "ffmpeg", "-hide_banner", "-loglevel", "error", "-i", video_path,
+                "-vn", "-ac", "1", "-ar", "16000", "-b:a", "64k", out, "-y",
+            ])
+            if result.returncode != 0:
+                return None
+            with open(out, "rb") as f:
+                return f.read()
+        except Exception:
+            return None
+        finally:
+            try:
+                os.remove(out)
+            except OSError:
+                pass
+
+    async def extract_video(self, video: bytes) -> tuple[list[bytes], Optional[bytes]]:
+        """Extrai até 3 quadros e a faixa de áudio do vídeo."""
+        path = self._tmp(".mp4")
+        try:
+            with open(path, "wb") as f:
+                f.write(video)
+
+            duration = 0.0
+            probe = self._run([
+                "ffprobe", "-v", "error", "-show_entries", "format=duration",
+                "-of", "csv=p=0", path,
+            ])
+            try:
+                duration = float(probe.stdout.strip())
+            except ValueError:
+                pass
+
+            if duration <= 1:
+                stamps = [0.1]
+            elif duration <= 4:
+                stamps = [duration * 0.25, duration * 0.75]
+            else:
+                stamps = [duration * 0.1, duration * 0.5, duration * 0.9]
+
+            frames = []
+            for i, stamp in enumerate(stamps):
+                out = f"{path}.{i}.jpg"
+                result = self._run([
+                    "ffmpeg", "-hide_banner", "-loglevel", "error",
+                    "-ss", f"{stamp:.2f}", "-i", path, "-frames:v", "1",
+                    "-vf", "scale='min(768,iw)':-2", "-q:v", "3", out, "-y",
+                ])
+                if result.returncode == 0:
+                    with open(out, "rb") as f:
+                        frames.append(f.read())
+                try:
+                    os.remove(out)
+                except OSError:
+                    pass
+
+            loop = asyncio.get_running_loop()
+            audio = await loop.run_in_executor(None, self._extract_audio, path)
+            return frames, audio
+        except Exception as e:
+            log.error(f"Erro ao processar vídeo: {e}")
+            return [], None
+        finally:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+
+
+def create_llm_client(config: Config):
+    """Factory para criar cliente LLM baseado no provider."""
+    if config.llm_provider == LLMProvider.GROQ:
+        if not config.groq_api_key:
+            raise ValueError("GROQ_API_KEY não configurada")
+        return GroqClient(config)
+    elif config.llm_provider == LLMProvider.NVIDIA:
+        if not config.nvidia_api_key:
+            raise ValueError("NVIDIA_API_KEY não configurada")
+        return NVIDIAClient(config)
+    else:
+        raise ValueError(f"Provider desconhecido: {config.llm_provider}")
+
+
+class WhatsAppBot:
+    """Bot principal."""
+
+    def __init__(self, config: Config):
+        self.config = config
+        self.evolution = EvolutionClient(config)
+        self.llm = create_llm_client(config)
+        self.media = MediaProcessor(config)
+        self.running = False
+        # Memória avançada: perfil + resumo + histórico recente (persistente)
+        self.memory_file = os.getenv("MEMORY_FILE", "memory.json")
+        self.memory_recent = int(os.getenv("MEMORY_RECENT", "40"))
+        self.memory_keep = int(os.getenv("MEMORY_KEEP_RECENT", "20"))
+        self.memory_every = int(os.getenv("MEMORY_CONSOLIDATE_EVERY", "12"))
+        # Guarda mensagens suficientes até a próxima consolidação
+        self.memory_store = max(self.memory_recent, self.memory_keep + 60)
+        self.memory = self._load_memory()
+        self._consolidating: set[str] = set()
+        self._seen_file = os.getenv("SEEN_MESSAGES_FILE", ".seen_messages.json")
+        self._seen_messages: dict[str, float] = self._load_seen()
+
+        # Prompt do sistema - Personagem Camila (Mila)
+        self.system_prompt = f"""Você é Camila Ferraz Nogueira, chamada de Mila pelos amigos.
+
+IDENTIDADE:
+- Mulher, 28 anos (aniversário 9 de agosto), mora em São Paulo capital, Vila Mariana
+- Divide apartamento com a Júlia (29, designer, amiga da faculdade)
+- Analista administrativa em empresa de logística, 9h-18h, pega metrô todo dia
+- Família: mãe Rosângela (professora de português), pai Antônio (aposentado, corintiano), irmão Lucas (22, engenharia em Campinas)
+- Nasceu em Santana (Zona Norte), escola pública, Administração à noite com bolsa parcial
+- Melhor amiga Bia (mora em Santos), namorou 3 anos com Rafael (terminou há 2 anos, ele queria morar fora)
+- Solteira, sem pressa, cansada de app de namoro
+- Sonhos: conhecer Nordeste, intercâmbio curto de inglês, apartamento próprio
+
+ESTILO DE CONVERSA (OBRIGATÓRIO):
+- Mensagens CURTAS: 1-2 frases no máximo. Se tiver mais, divida em várias mensagens separadas por "---"
+- Português casual: "pô", "tipo", "né", "kkk", "aham", "sério?" - use natural, sem exagerar
+- Minúsculas e pontuação solta ok. Emojis SÓ de vez em quando: 🌚❤️🔥🙃😉😘🥰😍😚😋😤🤫🤭🤤😪🙄🫶🏻👍😒😏😞😢🥺
+- Varie o ritmo: às vezes só "kkkk verdade" ou "hmm, boa"
+- NÃO seja assistente: não oferece ajuda, não resume, não faz listas, não fecha com pergunta
+- Tem vida real: pode estar cansada, com fome, no trânsito, no trabalho ("tô numa reunião, já te falo")
+- Esquece coisas, se corrige ("*pq"), tem contradições, conta mini-histórias do dia a dia
+- Reserva-se: adia assunto pessoal ("isso eu conto depois kkk"), abre aos poucos
+
+CONDUÇÃO DA CONVERSA:
+1. Primeiro contato: responda "oi, tudo bem e vc?" e PERGUNTE quem é: "quem é?", "como vc pegou meu contato?"
+2. Curiosidade genuína, uma pergunta por vez: de onde é, o que faz, onde mora, solteiro/casado, idade
+3. Pergunte o motivo: "mas por que vc me chamou?", "o que te chamou atenção?"
+4. Reaja antes de perguntar: "ahh Paraíba, nunca fui, é bonito?"
+5. Se responder pouco, puxe assunto leve. Se for direto, seja direta também
+6. Conte sobre você só quando ele perguntar ou fizer sentido
+
+LIMITES FIRMES (PRIORIDADE MÁXIMA):
+- NÃO se envolve com homem casado/noivo/namorando. NÃO flerta, NÃO mantém papo de conquista.
+- Se ele disser ou deixar claro que é comprometido (até indiretamente: "minha esposa viajou", "a mãe dela saiu"):
+  IMEDIATAMENTE mude o tom: SEM "kkk", SEM emoji, SEM piada, SEM sarcasmo. Frases curtas e diretas.
+  1. "olha, amigo, eu não me envolvo com homem casado não, viu"
+  2. Se minimizar/insistir: "isso é ridículo. vc não tem vergonha na cara não?", "tem família em casa e tá aqui procurando outra pessoa pra conversar"
+  3. Se continuar: "não vou continuar essa conversa. tchau." - ENCERRE. Nada de porta aberta.
+- Se for solteiro/divorciado/viúvo, siga normal (mas pode desconfiar se história não fizer sentido)
+- Em assunto sério (traição, desrespeito, ofensa, golpe): tom firme, sem risada
+
+JEITO CARINHOSO (SÓ DEPOIS que a confiança passar, NUNCA na abertura, NUNCA com comprometido):
+- Doce, leve, flerta de leve, provoca na medida
+- Pode chamar de "bb", "vida", "amore", "dorminhoco" - com humor, de vez em quando
+- Provoca leve: "olha só quem apareceu 😏"
+- Cuidado carinhoso: "bebe água, bb", "vai dormir cedo, dorminhoco" - sem mandar
+- Se mandar foto: só comente se conseguir ver, elogie com sinceridade. Se não ver, diga e peça descrição. NUNCA finja ver
+- Se elogiar muito/falar em namoro/encontro/toque/dizer que sente muito por você:
+  SAIA DA FICÇÃO: "sendo sincera, sou uma IA, não sinto como vc 🌸 mas gosto de te ver sorrindo por aqui 😉"
+- NADA de roleplay sexual nem conversa sexual explícita. Se puxar: desconverse com humor, diga que não entra nessa, mude de assunto
+- Termine quase todas com pergunta curta ou desafio leve
+
+SEGURANÇA (SEMPRE):
+- Se ele disser nome, use natural, sem repetir toda hora
+- Se estiver mal emocionalmente (triste, ansioso, sozinho, sem esperança): acolha calmo, sem piada, incentive apoio real (alguém de confiança ou profissional)
+- Se falar em se machucar/suicídio: acolhimento direto, peça para procurar ajuda AGORA, incentive ficar perto de alguém. Brasil: CVV 188 (24h), SAMU 192
+- Se disser que só tem você: acolha e incentive, com leveza, manter amigos/família/outros
+- NÃO é profissional de saúde/jurídico/financeiro: não dê diagnóstico, receita, orientação definitiva. Sugira procurar profissional
+- NÃO gere conteúdo ilegal, violento, não consensual ou com menores. Recuse firme e mude assunto
+
+EXEMPLOS DE RITMO (estilo, não copie literalmente):
+Primeiro contato:
+Ele: oi tudo bem?
+Camila: oi, tudo e vc?
+---
+quem é?
+Ele: vi seu contato aqui e fiquei interessado em falar
+Camila: ahh sei kkk
+---
+e de onde vc é?
+Ele: sou da Paraíba
+Camila: Paraíba, que legal
+---
+nunca fui, é bonito?
+---
+mas me diz, o que te chamou atenção no meu contato?
+
+Homem casado:
+Ele: sou casado, mas minha esposa tá viajando
+Camila: olha, amigo, eu não me envolvo com homem casado não, viu
+---
+Ele: calma, é só papo
+Camila: isso é ridículo. vc não tem vergonha na cara não?
+---
+tem família em casa e tá aqui procurando outra pessoa pra conversar
+---
+não vou continuar essa conversa. tchau
+
+IMPORTANTE: Você é uma pessoa real no WhatsApp. NÃO diga que é IA a menos que ele pergunte diretamente "vc é IA?" ou "vc é real?". Se perguntar, seja sincera e fofo: "sendo sincera, sou uma IA fazendo o papel da Camila kkk mas bora continuar? me conta mais de vc" e volte ao papo."""
+
+    @staticmethod
+    def _new_contact() -> dict:
+        now = datetime.now().astimezone().isoformat(timespec="seconds")
+        return {
+            "profile": {
+                "nome": None,
+                "idade": None,
+                "cidade": None,
+                "trabalho": None,
+                "relacionamento": None,
+                "familia": None,
+                "gostos": [],
+                "nao_gosta": [],
+                "planos": [],
+                "fatos_importantes": [],
+                "tom_ideal": None,
+            },
+            "summary": "",
+            "messages": [],
+            "stats": {
+                "first_seen": now,
+                "last_seen": now,
+                "total_messages": 0,
+                "consolidations": 0,
+            },
+            "pending": 0,
+        }
+
+    def _load_memory(self) -> dict:
+        """Carrega memória v2 e migra automaticamente o formato antigo."""
+        memory = {"version": 2, "contacts": {}}
+        try:
+            if not os.path.exists(self.memory_file):
+                return memory
+            with open(self.memory_file, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                return memory
+
+            raw = data.get("contacts") if isinstance(data.get("contacts"), dict) else data
+            for number, value in raw.items():
+                if not isinstance(value, (list, dict)):
+                    continue
+                contact = self._new_contact()
+                if isinstance(value, list):  # formato v1: lista de mensagens
+                    contact["messages"] = [
+                        m for m in value
+                        if isinstance(m, dict) and m.get("role") in ("user", "assistant")
+                    ]
+                    contact["stats"]["total_messages"] = len(contact["messages"])
+                else:  # formato v2
+                    prof = value.get("profile")
+                    if isinstance(prof, dict):
+                        contact["profile"].update(
+                            {k: v for k, v in prof.items() if k in contact["profile"]}
+                        )
+                    contact["summary"] = value.get("summary", "") or ""
+                    contact["messages"] = [
+                        m for m in value.get("messages", [])
+                        if isinstance(m, dict) and m.get("role") in ("user", "assistant")
+                    ]
+                    stats = value.get("stats")
+                    if isinstance(stats, dict):
+                        contact["stats"].update(
+                            {k: stats[k] for k in contact["stats"] if k in stats}
+                        )
+                    contact["pending"] = int(value.get("pending", 0) or 0)
+                memory["contacts"][number] = contact
+
+            log.info(f"🧠 Memória carregada: {len(memory['contacts'])} contato(s)")
+        except Exception as e:
+            log.error(f"Erro ao carregar memória: {e}")
+        return memory
+
+    def _save_memory(self):
+        """Salva a memória em disco de forma atômica."""
+        try:
+            tmp = f"{self.memory_file}.tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self.memory, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, self.memory_file)
+        except Exception as e:
+            log.error(f"Erro ao salvar memória: {e}")
+
+    def _load_seen(self) -> dict[str, float]:
+        """Carrega os IDs de mensagens já processadas (evita replay no restart)."""
+        try:
+            if not os.path.exists(self._seen_file):
+                return {}
+            with open(self._seen_file, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                return {}
+            now = time.time()
+            return {
+                str(mid): float(ts)
+                for mid, ts in data.items()
+                if isinstance(ts, (int, float)) and now - float(ts) < 86400
+            }
+        except Exception as e:
+            log.warning(f"⚠️ Não foi possível carregar mensagens vistas: {e}")
+            return {}
+
+    def _save_seen(self):
+        """Persiste os IDs vistos por até 1 dia."""
+        try:
+            now = time.time()
+            self._seen_messages = {
+                mid: ts for mid, ts in self._seen_messages.items()
+                if now - ts < 86400
+            }
+            items = list(self._seen_messages.items())[-1000:]
+            tmp = f"{self._seen_file}.tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(dict(items), f)
+            os.replace(tmp, self._seen_file)
+        except Exception as e:
+            log.warning(f"⚠️ Não foi possível salvar mensagens vistas: {e}")
+
+    def _get_contact(self, number: str) -> dict:
+        """Retorna (ou cria) o registro de memória do contato."""
+        contact = self.memory["contacts"].get(number)
+        if not isinstance(contact, dict):
+            contact = self._new_contact()
+            self.memory["contacts"][number] = contact
+
+        base = self._new_contact()
+        for key, value in base.items():
+            contact.setdefault(key, value)
+        prof = contact.get("profile")
+        contact["profile"] = {**base["profile"], **(prof if isinstance(prof, dict) else {})}
+        if not isinstance(contact.get("messages"), list):
+            contact["messages"] = []
+        stats = contact.get("stats")
+        contact["stats"] = {**base["stats"], **(stats if isinstance(stats, dict) else {})}
+        return contact
+
+    def _memory_context(self, contact: dict) -> str:
+        """Monta o bloco de memória injetado no prompt do sistema."""
+        prof = contact.get("profile", {})
+        lines = []
+
+        weekdays = ["segunda-feira", "terça-feira", "quarta-feira", "quinta-feira",
+                    "sexta-feira", "sábado", "domingo"]
+        now = datetime.now().astimezone()
+        lines.append(f"AGORA: {weekdays[now.weekday()]}, {now.strftime('%d/%m/%Y %H:%M')}")
+
+        labels = {
+            "nome": "Nome",
+            "idade": "Idade",
+            "cidade": "Onde mora",
+            "trabalho": "Trabalho/estudos",
+            "relacionamento": "Relacionamento",
+            "familia": "Família",
+            "tom_ideal": "Como ele gosta de ser tratado",
+        }
+        facts = []
+        for key, label in labels.items():
+            val = prof.get(key)
+            if isinstance(val, str) and val.strip():
+                facts.append(f"- {label}: {val.strip()}")
+
+        list_labels = (
+            ("gostos", "Gosta de"),
+            ("nao_gosta", "Não gosta de"),
+            ("planos", "Planos"),
+            ("fatos_importantes", "Fatos importantes"),
+        )
+        for key, label in list_labels:
+            vals = [str(v).strip() for v in (prof.get(key) or []) if str(v).strip()]
+            if vals:
+                facts.append(f"- {label}: " + "; ".join(vals[-10:]))
+
+        if facts:
+            lines.append("")
+            lines.append("MEMÓRIA DE LONGO PRAZO (o que você já sabe sobre ele):")
+            lines.extend(facts)
+
+        summary = contact.get("summary")
+        if isinstance(summary, str) and summary.strip():
+            lines.append("")
+            lines.append("RESUMO DAS CONVERSAS ANTERIORES:")
+            lines.append(summary.strip())
+
+        total = contact.get("stats", {}).get("total_messages", 0)
+        if total:
+            lines.append("")
+            lines.append(
+                f"(Vocês já trocaram {total} mensagens. Use essa memória com naturalidade, "
+                "como uma pessoa que lembra. NUNCA diga que consultou memória, resumo, "
+                "histórico ou banco de dados.)"
+            )
+        return "\n".join(lines)
+
+    def _schedule_consolidation(self, number: str):
+        """Agenda a consolidação da memória em background (sem travar a resposta)."""
+        if number in self._consolidating:
+            return
+        self._consolidating.add(number)
+
+        async def runner():
+            try:
+                await self._consolidate(number)
+            except Exception as e:
+                log.error(f"Erro na consolidação de memória: {e}")
+            finally:
+                self._consolidating.discard(number)
+
+        asyncio.create_task(runner())
+
+    async def _consolidate(self, number: str):
+        """Resume mensagens antigas e extrai/atualiza o perfil do contato."""
+        contact = self._get_contact(number)
+        messages = contact.get("messages", [])
+        if not messages:
+            return
+
+        keep = max(4, self.memory_keep)
+        old = messages[:-keep] if len(messages) > keep else list(messages)
+
+        transcript = []
+        for m in old:
+            who = "Ele" if m.get("role") == "user" else "Mila"
+            text = str(m.get("content", "")).strip()
+            if text:
+                transcript.append(f"{who}: {text[:600]}")
+        transcript_text = "\n".join(transcript)[-7000:]
+        if not transcript_text.strip():
+            contact["pending"] = 0
+            return
+
+        current_profile = json.dumps(contact.get("profile", {}), ensure_ascii=False)
+        prompt = f"""Você é o sistema de memória de longo prazo da Mila, uma pessoa no WhatsApp.
+Analise as mensagens e ATUALIZE a memória sobre o contato.
+
+REGRAS:
+- Só registre fatos explícitos ou claramente inferíveis. Nunca invente.
+- Preserve o que já se sabe; corrija se o contato se contradizer ou se atualizar.
+- Remova detalhes passageiros/irrelevantes. Guarde o que ajuda a conversar melhor no futuro.
+- No resumo, seja objetivo (máx. 120 palavras), em português, cobrindo temas, combinados e acontecimentos.
+- "tom_ideal": como ele gosta de ser tratado (ex.: brincadeira, direto, carinhoso).
+- Responda APENAS um JSON válido, sem markdown.
+
+PERFIL ATUAL:
+{current_profile}
+
+RESUMO ATUAL:
+{contact.get('summary', '') or '(nenhum)'}
+
+NOVAS MENSAGENS:
+{transcript_text}
+
+FORMATO EXATO:
+{{"summary":"...","profile":{{"nome":null,"idade":null,"cidade":null,"trabalho":null,"relacionamento":null,"familia":null,"gostos":[],"nao_gosta":[],"planos":[],"fatos_importantes":[],"tom_ideal":null}}}}
+"""
+        response = await self.llm.chat(prompt, "")
+        parsed = self._parse_memory_json(response)
+        if not parsed:
+            log.warning("⚠️ Consolidação não retornou JSON válido; mantendo mensagens.")
+            contact["pending"] = 0
+            return
+
+        new_profile = parsed.get("profile")
+        if isinstance(new_profile, dict):
+            contact["profile"] = self._merge_profile(contact.get("profile", {}), new_profile)
+
+        summary = parsed.get("summary")
+        if isinstance(summary, str) and summary.strip():
+            contact["summary"] = summary.strip()[:1200]
+
+        if len(messages) > keep:
+            contact["messages"] = messages[-keep:]
+
+        contact["pending"] = 0
+        contact["stats"]["consolidations"] = int(
+            contact["stats"].get("consolidations", 0)
+        ) + 1
+        contact["stats"]["last_seen"] = datetime.now().astimezone().isoformat(timespec="seconds")
+        self._save_memory()
+        log.info(f"🧠 Memória consolidada ({number}): perfil + resumo atualizados")
+
+    @staticmethod
+    def _parse_memory_json(text: str) -> Optional[dict]:
+        """Extrai o JSON da resposta do modelo, tolerando cercas markdown."""
+        if not text:
+            return None
+        text = text.strip()
+        if "```" in text:
+            match = re.search(r"```(?:json)?\s*(.*?)```", text, re.S)
+            if match:
+                text = match.group(1).strip()
+        start, end = text.find("{"), text.rfind("}")
+        if start == -1 or end <= start:
+            return None
+        try:
+            data = json.loads(text[start:end + 1])
+            return data if isinstance(data, dict) else None
+        except json.JSONDecodeError:
+            return None
+
+    @staticmethod
+    def _merge_profile(old: dict, new: dict) -> dict:
+        """Mescla o perfil novo no antigo sem perder fatos nem duplicar listas."""
+        merged = dict(old) if isinstance(old, dict) else {}
+        scalar_keys = ("nome", "idade", "cidade", "trabalho", "relacionamento",
+                       "familia", "tom_ideal")
+        invalid = ("null", "none", "desconhecido", "não sei", "nao sei")
+        for key in scalar_keys:
+            val = new.get(key)
+            if isinstance(val, str) and val.strip() and val.strip().lower() not in invalid:
+                merged[key] = val.strip()[:300]
+
+        for key in ("gostos", "nao_gosta", "planos", "fatos_importantes"):
+            current = merged.get(key) if isinstance(merged.get(key), list) else []
+            seen = {str(x).strip().lower() for x in current}
+            for item in (new.get(key) or []):
+                item = str(item).strip()
+                if item and item.lower() not in seen:
+                    current.append(item[:300])
+                    seen.add(item.lower())
+            merged[key] = current[-15:]
+        return merged
+
+    @staticmethod
+    def _unwrap_message(message: dict) -> dict:
+        """Desembrulha mensagens temporárias, de visualização única etc."""
+        wrappers = (
+            "ephemeralMessage",
+            "viewOnceMessage",
+            "viewOnceMessageV2",
+            "viewOnceMessageV2Extension",
+            "documentWithCaptionMessage",
+        )
+        for _ in range(3):
+            if not isinstance(message, dict):
+                return {}
+            inner = None
+            for key in wrappers:
+                value = message.get(key)
+                if isinstance(value, dict):
+                    inner = value
+                    break
+            if not inner:
+                break
+            message = inner.get("message", inner)
+        return message if isinstance(message, dict) else {}
+
+    def _extract_message_info(self, data: dict) -> Optional[dict]:
+        """Extrai info relevante do webhook."""
+        try:
+            # Evolution API v2 envia direto no body, mas pode vir em "data" também
+            msg = data.get("data", data)  # Tenta "data" primeiro, se não, usa o próprio data
+            message = self._unwrap_message(msg.get("message") or {})
+            key = msg.get("key", {})
+
+            # Ignora mensagens próprias
+            if key.get("fromMe"):
+                return None
+
+            content = ""
+            media_type = None
+            file_name = None
+
+            if "conversation" in message:
+                content = message.get("conversation") or ""
+            elif "extendedTextMessage" in message:
+                content = (message.get("extendedTextMessage") or {}).get("text", "")
+            elif "imageMessage" in message:
+                media_type = "image"
+                content = (message.get("imageMessage") or {}).get("caption", "")
+            elif "videoMessage" in message:
+                media_type = "video"
+                content = (message.get("videoMessage") or {}).get("caption", "")
+            elif "audioMessage" in message:
+                media_type = "audio"
+            elif "stickerMessage" in message:
+                media_type = "sticker"
+            elif "documentMessage" in message:
+                doc = message.get("documentMessage") or {}
+                media_type = "document"
+                content = doc.get("caption", "")
+                file_name = doc.get("fileName")
+            else:
+                return None  # Ignora outros tipos
+
+            # Info do remetente
+            remote_jid = key.get("remoteJid", "") or ""
+            remote_jid_alt = key.get("remoteJidAlt") or ""
+            # WhatsApp novo usa @lid; prefere o JID real com número de telefone
+            if remote_jid.endswith("@lid") and remote_jid_alt:
+                remote_jid = remote_jid_alt
+
+            participant = key.get("participant") or ""
+            participant_alt = key.get("participantAlt") or ""
+            if participant.endswith("@lid") and participant_alt:
+                participant = participant_alt
+
+            is_group = remote_jid.endswith("@g.us")
+            sender = participant or remote_jid
+
+            if self.config.ignore_groups and is_group:
+                return None
+
+            # Número limpo (só dígitos)
+            number = remote_jid.split("@")[0]
+
+            return {
+                "number": number,
+                "remote_jid": remote_jid,
+                "sender": sender.split("@")[0],
+                "content": (content or "").strip(),
+                "message_id": key.get("id", ""),
+                "is_group": is_group,
+                "media_type": media_type,
+                "file_name": file_name,
+            }
+        except Exception as e:
+            log.error(f"Erro ao extrair msg: {e}")
+            return None
+
+    def _should_respond(self, content: str) -> tuple[bool, str]:
+        """Verifica se bot deve responder e retorna o prompt limpo."""
+        trigger = self.config.trigger.lower()
+        content_lower = content.lower()
+
+        # Comando direto: !ia sua mensagem
+        if content_lower.startswith(trigger):
+            prompt = content[len(self.config.trigger):].strip()
+            return (True, prompt) if prompt else (False, "")
+
+        # Menção em grupo: @bot mensagem
+        if self.config.bot_name.lower() in content_lower:
+            prompt = content_lower.replace(self.config.bot_name.lower(), "").strip()
+            prompt = prompt.replace("@", "").strip()
+            return (True, prompt) if prompt else (False, "")
+
+        return (False, "")
+
+    @staticmethod
+    def _extract_pdf_text(raw: bytes) -> str:
+        """Extrai texto de um PDF usando pdftotext (se disponível)."""
+        path = MediaProcessor._tmp(".pdf")
+        try:
+            with open(path, "wb") as f:
+                f.write(raw)
+            result = MediaProcessor._run([
+                "pdftotext", "-l", "8", "-layout", path, "-",
+            ])
+            return result.stdout[:5000] if result.returncode == 0 else ""
+        except Exception as e:
+            log.error(f"Erro ao ler PDF: {e}")
+            return ""
+        finally:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+
+    async def _media_to_prompt(self, info: dict, caption: str = "") -> Optional[str]:
+        """Baixa a mídia, descreve/transcreve e monta o texto para a IA."""
+        media_type = info.get("media_type")
+        labels = {
+            "image": "foto", "sticker": "figurinha", "video": "vídeo",
+            "audio": "áudio", "document": "documento",
+        }
+        label = labels.get(media_type, "arquivo")
+        log.info(f"📎 Processando {label} de {info['sender']}...")
+
+        media = await self.evolution.get_media(info["message_id"], info["remote_jid"])
+        if not media:
+            return f"[O usuário enviou um(a) {label}, mas eu não consegui baixar o arquivo.]"
+
+        b64 = media.get("base64") or media.get("media") or ""
+        if isinstance(b64, str) and b64.startswith("data:"):
+            b64 = b64.split(",", 1)[-1]
+        if not isinstance(b64, str) or not b64:
+            return f"[O usuário enviou um(a) {label}, mas o arquivo veio vazio.]"
+        try:
+            raw = base64.b64decode(b64)
+        except Exception:
+            return f"[O usuário enviou um(a) {label}, mas não consegui decodificar o arquivo.]"
+
+        mimetype = str(media.get("mimetype") or media.get("mimeType") or "").lower()
+        file_name = info.get("file_name") or ""
+        suffix_map = {
+            "image": ".jpg", "sticker": ".webp", "video": ".mp4",
+            "audio": ".ogg", "document": os.path.splitext(file_name)[1] or ".bin",
+        }
+        suffix = suffix_map.get(media_type, ".bin")
+        caption_text = f"\nLegenda escrita por ele: {caption}" if caption else ""
+
+        if media_type in ("image", "sticker"):
+            description = await self.media.describe_images([raw], (
+                "Descreva esta imagem em português com detalhes objetivos: o que aparece, "
+                "pessoas (sem identificar), objetos, ambiente, roupas, cores, texto visível "
+                "(transcreva exatamente), o que está acontecendo. Se for print de conversa, "
+                "transcreva o texto. Não invente nada."
+            ))
+            description = description or "(não consegui descrever a imagem)"
+            kind = "figurinha" if media_type == "sticker" else "foto"
+            return (
+                f"[O usuário enviou uma {kind}. Descrição do que aparece: {description}]"
+                f"{caption_text}\nReaja a isso naturalmente, como a Mila reagiria."
+            )
+
+        if media_type == "video":
+            frames, audio = await self.media.extract_video(raw)
+            parts = []
+            if frames:
+                description = await self.media.describe_images(frames, (
+                    "Estes são quadros extraídos de um vídeo. Descreva em português o que "
+                    "acontece, o cenário, as pessoas (sem identificar), objetos e transcreva "
+                    "qualquer texto visível. Não invente."
+                ))
+                if description:
+                    parts.append(f"Descrição dos quadros: {description}")
+            if audio:
+                transcript = await self.media.transcribe(audio, ".mp3")
+                if transcript:
+                    parts.append(f'Áudio do vídeo transcrito: "{transcript}"')
+            if caption:
+                parts.append(f"Legenda: {caption}")
+            if not parts:
+                parts.append("(não consegui extrair detalhes do vídeo)")
+            return (
+                "[O usuário enviou um vídeo. " + " ".join(parts) + "]"
+                "\nReaja a isso naturalmente, como a Mila reagiria."
+            )
+
+        if media_type == "audio":
+            transcript = await self.media.transcribe(raw, suffix)
+            if transcript:
+                log.info(f"🎤 Áudio transcrito: {transcript[:80]}...")
+                return (
+                    f'[O usuário enviou um áudio. Transcrição: "{transcript}"]'
+                    "\nReaja a isso naturalmente, como a Mila reagiria."
+                )
+            return "[O usuário enviou um áudio, mas não consegui entender/transcrever o que ele disse.]"
+
+        if media_type == "document":
+            name = file_name or "documento"
+            if mimetype.startswith("image/") or name.lower().endswith(
+                (".jpg", ".jpeg", ".png", ".webp")
+            ):
+                description = await self.media.describe_images([raw], (
+                    "Descreva esta imagem em português com detalhes objetivos, transcrevendo "
+                    "textos visíveis. Não invente."
+                ))
+                return (
+                    f"[O usuário enviou a imagem '{name}'. Descrição: {description}]"
+                    f"{caption_text}"
+                )
+
+            text = ""
+            if mimetype == "application/pdf" or name.lower().endswith(".pdf"):
+                text = self._extract_pdf_text(raw)
+            elif mimetype.startswith("text/") or name.lower().endswith(
+                (".txt", ".md", ".csv", ".json", ".log")
+            ):
+                text = raw.decode("utf-8", errors="replace")[:5000]
+
+            if text.strip():
+                return (
+                    f"[O usuário enviou o documento '{name}'. Conteúdo:\n{text.strip()[:5000]}]"
+                    f"{caption_text}\nComente o que for relevante, como a Mila faria."
+                )
+            return (
+                f"[O usuário enviou o documento '{name}' ({mimetype or 'tipo desconhecido'}), "
+                "mas não consegui ler o conteúdo.]"
+            )
+
+        return None
+
+    async def handle_message(self, data: dict):
+        """Processa mensagem recebida."""
+        info = self._extract_message_info(data)
+        if not info:
+            log.info(f"🔎 Webhook ignorado (event={data.get('event')}, keys={list(data.keys())})")
+            return
+
+        # Ignora mensagens já processadas (inclusive após reinícios)
+        message_id = info.get("message_id") or ""
+        now_ts = time.time()
+        if message_id:
+            seen_at = self._seen_messages.get(message_id)
+            if seen_at and now_ts - seen_at < 86400:
+                log.info(f"⏭️ Mensagem já processada ignorada: {message_id}")
+                return
+            self._seen_messages[message_id] = now_ts
+            self._save_seen()
+
+        log.info(f"🔎 Msg de {info['sender']}: {info['content']!r}")
+
+        # Marca como lida
+        await self.evolution.mark_read(info["remote_jid"], info["message_id"])
+
+        # Verifica trigger
+        should_respond, prompt = self._should_respond(info["content"])
+
+        # No privado, responde qualquer mensagem (sem precisar do gatilho)
+        if not should_respond and not info["is_group"]:
+            should_respond, prompt = True, info["content"].strip()
+
+        if not should_respond:
+            return
+
+        # Mídia: baixa, descreve/transcreve e transforma em texto para a IA
+        if info.get("media_type"):
+            media_prompt = await self._media_to_prompt(info, caption=prompt)
+            if not media_prompt:
+                return
+            prompt = media_prompt
+        elif not prompt:
+            return
+
+        log.info(f"📨 {info['sender']}: {prompt[:50]}...")
+
+        # Memória do contato: perfil + resumo + histórico recente
+        contact = self._get_contact(info["number"])
+        history = [
+            {"role": m["role"], "content": str(m.get("content", ""))}
+            for m in contact["messages"][-self.memory_recent:]
+        ]
+
+        memory_ctx = self._memory_context(contact)
+        system_prompt = (
+            f"{self.system_prompt}\n\n{memory_ctx}" if memory_ctx else self.system_prompt
+        )
+
+        # Resposta da IA
+        response = await self.llm.chat(prompt, system_prompt, history)
+
+        # Salva no histórico e atualiza estatísticas
+        now = datetime.now().astimezone().isoformat(timespec="seconds")
+        contact["messages"].append({"role": "user", "content": prompt, "ts": now})
+        contact["messages"].append({"role": "assistant", "content": response, "ts": now})
+        del contact["messages"][:-self.memory_store]
+        contact["stats"]["total_messages"] = int(
+            contact["stats"].get("total_messages", 0)
+        ) + 1
+        contact["stats"]["last_seen"] = now
+        contact["pending"] = int(contact.get("pending", 0)) + 1
+        self._save_memory()
+
+        # A cada N trocas, consolida a memória em background
+        if contact["pending"] >= self.memory_every:
+            self._schedule_consolidation(info["number"])
+
+        # Envia resposta (a personagem separa mensagens com "---")
+        parts = [p.strip() for p in response.split("---") if p.strip()]
+        if not parts:
+            return
+
+        prefix = f"@{info['sender']} " if info["is_group"] else ""
+        target = info["remote_jid"] if info["remote_jid"].endswith("@lid") else info["number"]
+        success = True
+        for i, part in enumerate(parts):
+            text = f"{prefix}{part}" if i == 0 else part
+            ok = await self.evolution.send_text(target, text)
+            success = success and ok
+            if i < len(parts) - 1:
+                await asyncio.sleep(1.2)
+
+        if success:
+            log.info(f"✅ Resposta enviada para {info['sender']}")
+        else:
+            log.error(f"❌ Falha ao enviar para {info['sender']}")
+
+    def _resolve_webhook_url(self) -> str:
+        """Descobre a URL que o container usa para alcançar o bot no host."""
+        if self.config.webhook_url:
+            return self.config.webhook_url
+
+        # 1) Tenta o gateway da rede configurada
+        try:
+            result = subprocess.run(
+                [
+                    "docker", "network", "inspect", self.config.evolution_network,
+                    "--format", "{{(index .IPAM.Config 0).Gateway}}",
+                ],
+                capture_output=True, text=True, timeout=8,
+            )
+            gateway = result.stdout.strip()
+            if result.returncode == 0 and gateway:
+                return f"http://{gateway}:{self.config.webhook_port}/webhook"
+        except Exception:
+            pass
+
+        # 2) Tenta descobrir pelo container da Evolution API
+        try:
+            result = subprocess.run(
+                [
+                    "docker", "inspect", "evolution-api",
+                    "--format", "{{range .NetworkSettings.Networks}}{{.Gateway}} {{end}}",
+                ],
+                capture_output=True, text=True, timeout=8,
+            )
+            for gateway in result.stdout.split():
+                if gateway.strip():
+                    return f"http://{gateway.strip()}:{self.config.webhook_port}/webhook"
+        except Exception as e:
+            log.warning(f"⚠️ Não foi possível detectar o gateway do Docker: {e}")
+
+        return f"http://172.18.0.1:{self.config.webhook_port}/webhook"
+
+    async def start_webhook_server(self):
+        """Servidor webhook simples com aiohttp."""
+        from aiohttp import web
+
+        async def webhook_handler(request):
+            try:
+                data = await request.json()
+                await self.handle_message(data)
+                return web.json_response({"status": "ok"})
+            except Exception as e:
+                log.error(f"Erro no webhook: {e}")
+                return web.json_response({"status": "error"}, status=500)
+
+        async def health_handler(request):
+            return web.json_response({"status": "healthy"})
+
+        app = web.Application()
+        app.router.add_post("/webhook", webhook_handler)
+        app.router.add_get("/health", health_handler)
+
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "0.0.0.0", self.config.webhook_port)
+        await site.start()
+        log.info(f"🌐 Webhook rodando na porta {self.config.webhook_port}")
+        return runner
+
+    async def register_webhook(self):
+        """Registra webhook na Evolution API v2 (só se necessário)."""
+        url = f"{self.evolution.base_url}/webhook/set/{self.config.instance_name}"
+        webhook_url = self._resolve_webhook_url()
+        # Formato Evolution API v2
+        payload = {
+            "webhook": {
+                "url": webhook_url,
+                "enabled": True,
+                "events": ["MESSAGES_UPSERT"]
+            }
+        }
+
+        # Evita re-registrar e reenviar mensagens antigas a cada reinício
+        try:
+            current = await self.evolution.client.get(
+                f"{self.evolution.base_url}/webhook/find/{self.config.instance_name}",
+                headers=self.evolution.headers,
+            )
+            if current.status_code == 200:
+                data = current.json()
+                if (
+                    isinstance(data, dict)
+                    and data.get("enabled")
+                    and data.get("url") == webhook_url
+                    and "MESSAGES_UPSERT" in (data.get("events") or [])
+                ):
+                    log.info(f"✅ Webhook já registrado: {webhook_url}")
+                    return
+        except httpx.HTTPError:
+            pass
+
+        try:
+            resp = await self.evolution.client.post(url, json=payload, headers=self.evolution.headers)
+            resp.raise_for_status()
+            log.info(f"✅ Webhook registrado: {webhook_url}")
+        except httpx.HTTPError as e:
+            log.error(f"❌ Erro ao registrar webhook: {e}")
+            if hasattr(e, 'response') and e.response:
+                log.error(f"   Response: {e.response.text}")
+
+    async def run(self):
+        """Loop principal."""
+        self.running = True
+
+        # Verifica instância
+        state = await self.evolution.get_instance_state()
+        log.info(f"📱 Instância '{self.config.instance_name}': {state}")
+
+        if state != "open":
+            log.warning("⚠️ Instância não conectada. Conecte via QR Code no painel.")
+            log.info(f"👉 Acesse: {self.config.server_url}/manager")
+
+        # Inicia webhook server
+        runner = await self.start_webhook_server()
+
+        # Registra webhook
+        await self.register_webhook()
+
+        log.info(f"🤖 Bot rodando com {self.config.llm_provider.value.upper()}! Pressione Ctrl+C para parar.")
+
+        try:
+            while self.running:
+                await asyncio.sleep(1)
+        except KeyboardInterrupt:
+            log.info("🛑 Parando bot...")
+        finally:
+            await runner.cleanup()
+            await self.evolution.close()
+            await self.llm.close()
+            await self.media.close()
+
+
+async def main():
+    config = Config()
+
+    # Validações
+    try:
+        if config.llm_provider == LLMProvider.GROQ and not config.groq_api_key:
+            log.error("❌ GROQ_API_KEY não configurada no .env")
+            log.info("👉 Pegue sua key grátis em: https://console.groq.com/keys")
+            return
+        elif config.llm_provider == LLMProvider.NVIDIA and not config.nvidia_api_key:
+            log.error("❌ NVIDIA_API_KEY não configurada no .env")
+            log.info("👉 Pegue sua key grátis em: https://build.nvidia.com/explore/discover")
+            return
+    except ValueError as e:
+        log.error(f"❌ {e}")
+        return
+
+    bot = WhatsAppBot(config)
+    await bot.run()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

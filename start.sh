@@ -1,0 +1,121 @@
+#!/bin/bash
+set -e
+
+cd "$(dirname "$0")"
+
+echo "🚀 Iniciando WhatsApp Bot (Evolution API + LLM)"
+echo "================================================="
+
+# Dependências básicas
+for cmd in docker curl jq python3; do
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+        echo "❌ Comando '$cmd' não encontrado. Instale antes de continuar."
+        exit 1
+    fi
+done
+if ! command -v ffmpeg >/dev/null 2>&1; then
+    echo "⚠️  ffmpeg não encontrado — fotos/vídeos/áudios não serão processados."
+    echo "   Instale com: sudo apt install ffmpeg"
+fi
+if ! command -v pdftotext >/dev/null 2>&1; then
+    echo "⚠️  pdftotext não encontrado — leitura de PDF desativada."
+    echo "   Instale com: sudo apt install poppler-utils"
+fi
+
+# Verifica .env
+if [ ! -f .env ]; then
+    echo "⚠️  Arquivo .env não encontrado. Copiando de .env.example..."
+    cp .env.example .env
+    echo ""
+    echo "📝 EDITE o arquivo .env e configure:"
+    echo "   1. LLM_PROVIDER=groq ou nvidia"
+    echo "   2. A API key correspondente (GROQ_API_KEY ou NVIDIA_API_KEY)"
+    echo "   nano .env"
+    echo ""
+    echo "👉 Groq key:  https://console.groq.com/keys"
+    echo "👉 NVIDIA key: https://build.nvidia.com/explore/discover"
+    exit 1
+fi
+
+# Carrega variáveis
+set -a
+source .env
+set +a
+
+# Valida provider
+LLM_PROVIDER=${LLM_PROVIDER:-groq}
+echo "🤖 Provider LLM: $LLM_PROVIDER"
+
+if [ "$LLM_PROVIDER" = "groq" ]; then
+    if [ -z "$GROQ_API_KEY" ] || [ "$GROQ_API_KEY" = "sua_groq_api_key_aqui" ]; then
+        echo "❌ GROQ_API_KEY não configurada no .env"
+        echo "👉 Edite o .env e coloque sua key: https://console.groq.com/keys"
+        exit 1
+    fi
+    echo "📦 Modelo: ${GROQ_MODEL:-llama-3.1-70b-versatile}"
+elif [ "$LLM_PROVIDER" = "nvidia" ]; then
+    if [ -z "$NVIDIA_API_KEY" ] || [ "$NVIDIA_API_KEY" = "sua_nvidia_api_key_aqui" ]; then
+        echo "❌ NVIDIA_API_KEY não configurada no .env"
+        echo "👉 Edite o .env e coloque sua key: https://build.nvidia.com/explore/discover"
+        exit 1
+    fi
+    echo "📦 Modelo: ${NVIDIA_MODEL:-nvidia/nemotron-3-ultra-550b-a55b}"
+else
+    echo "❌ LLM_PROVIDER inválido: $LLM_PROVIDER (use 'groq' ou 'nvidia')"
+    exit 1
+fi
+
+# Sobe Evolution API
+echo "🐳 Subindo Evolution API (Postgres + Redis)..."
+docker compose up -d
+
+# Aguarda banco ficar pronto
+echo "⏳ Aguardando serviços ficarem prontos..."
+sleep 10
+
+# Verifica se instância existe, senão cria
+echo "🔍 Verificando instância '$EVOLUTION_INSTANCE_NAME'..."
+INSTANCE_EXISTS=$(curl -s -H "apikey: $EVOLUTION_API_KEY" "$EVOLUTION_SERVER_URL/instance/fetchInstances" | jq -r ".[] | select(.name == \"$EVOLUTION_INSTANCE_NAME\") | .name" 2>/dev/null || echo "")
+
+if [ -z "$INSTANCE_EXISTS" ]; then
+    echo "📱 Criando instância '$EVOLUTION_INSTANCE_NAME'..."
+    curl -s -X POST "$EVOLUTION_SERVER_URL/instance/create" \
+        -H "apikey: $EVOLUTION_API_KEY" \
+        -H "Content-Type: application/json" \
+        -d "{\"instanceName\": \"$EVOLUTION_INSTANCE_NAME\", \"qrcode\": true, \"integration\": \"WHATSAPP-BAILEYS\"}" | jq .
+    echo ""
+    echo "📱 Instância criada! Conecte o WhatsApp:"
+    echo "   1. Acesse: $EVOLUTION_SERVER_URL/manager"
+    echo "   2. Clique na instância '$EVOLUTION_INSTANCE_NAME'"
+    echo "   3. Escaneie o QR Code com seu WhatsApp"
+    echo ""
+    echo "⏳ Aguardando conexão... (pressione Ctrl+C quando conectar e rode novamente)"
+    # Fica rodando para mostrar QR code no manager
+    docker compose logs -f evolution-api
+else
+    echo "✅ Instância já existe. Verificando estado..."
+    STATE=$(curl -s -H "apikey: $EVOLUTION_API_KEY" "$EVOLUTION_SERVER_URL/instance/connectionState/$EVOLUTION_INSTANCE_NAME" | jq -r '.instance.state' 2>/dev/null || echo "unknown")
+    echo "📱 Estado: $STATE"
+
+    if [ "$STATE" != "open" ]; then
+        echo "⚠️  WhatsApp não conectado. Conecte via painel:"
+        echo "   $EVOLUTION_SERVER_URL/manager"
+        echo ""
+        echo "⏳ Aguardando conexão... (Ctrl+C para sair e tentar depois)"
+        docker compose logs -f evolution-api
+    fi
+fi
+
+# Instala dependências Python se necessário
+if [ ! -d "venv" ]; then
+    echo "🐍 Criando virtualenv..."
+    python3 -m venv venv
+fi
+
+echo "📦 Instalando dependências..."
+source venv/bin/activate
+pip install -q -r requirements.txt
+
+# Inicia bot
+echo "🤖 Iniciando bot Python com $LLM_PROVIDER..."
+python bot.py

@@ -1,0 +1,31 @@
+# Segredos e configuração local
+.env
+.env.local
+.env.*.local
+!.env.example
+
+# Memória/conversas (dados privados)
+memory.json
+memory.json.tmp
+*.memory.json
+.seen_messages.json
+.seen_messages.json.tmp
+
+# Python
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Logs e temporários
+*.log
+/tmp/
+*.tmp
+
+# Editores e sistema
+.vscode/
+.idea/
+.DS_Store
