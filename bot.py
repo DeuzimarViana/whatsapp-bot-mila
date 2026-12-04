@@ -94,6 +94,8 @@ class Config:
     ignore_groups: bool = os.getenv("BOT_IGNORE_GROUPS", "false").lower() == "true"
     # Como responder em grupos: "mention" = só @menção/!trigger/reply ao bot | "all" = responde tudo como no privado
     group_mode: str = os.getenv("BOT_GROUP_MODE", "mention")
+    # Número do dono (recebe notificações de novos contatos e pode pedir relatórios)
+    owner_number: str = os.getenv("OWNER_NUMBER", "")
 
     # Digitação (presence "composing")
     typing_enabled: bool = os.getenv("BOT_TYPING", "true").lower() == "true"
@@ -1249,6 +1251,146 @@ Se nada significativo, responda []."""
                 parts.append(f"{key}={val.strip()[:30]}")
         return ", ".join(parts) if parts else "desconhecido"
 
+    async def _notify_owner_new_contact(self, info: dict):
+        """Notifica o dono quando um novo contato fala com a Mila."""
+        owner = self.config.owner_number
+        if not owner:
+            return
+        number = info["number"]
+        # Não notifica se for o próprio dono
+        if number == owner:
+            return
+        # Verifica se é um contato "novo" (primeira mensagem ou sem nome no perfil)
+        contact = self.memory["contacts"].get(number)
+        is_new = not contact or not contact.get("profile", {}).get("nome")
+        if not is_new:
+            return
+        
+        nome = contact.get("profile", {}).get("nome") if contact else None
+        display = nome or info["sender"]
+        msg_preview = info["content"][:100] if info["content"] else f"[{info.get('media_type', 'mídia')}]"
+        
+        texto = (
+            f"🆕 *Novo contato!*\n"
+            f"👤 {display} ({number})\n"
+            f"💬 \"{msg_preview}\"\n"
+            f"📱 {'Grupo' if info['is_group'] else 'Privado'}"
+        )
+        await self.evolution.send_text(owner, texto)
+
+    async def _handle_owner_command(self, info: dict) -> bool:
+        """Processa comandos do dono (relatórios, etc.). Retorna True se processou."""
+        owner = self.config.owner_number
+        if not owner or info["number"] != owner:
+            return False
+        
+        content = info["content"].strip().lower()
+        
+        # Comandos do dono
+        if content in ("!relatorio", "!report", "relatório", "report"):
+            await self._send_full_report(owner)
+            return True
+        
+        if content.startswith("!contato ") or content.startswith("!contact "):
+            target = content.split(" ", 1)[1].strip()
+            await self._send_contact_report(owner, target)
+            return True
+        
+        if content in ("!contatos", "!contacts", "lista", "list"):
+            await self._send_contacts_list(owner)
+            return True
+        
+        return False
+
+    async def _send_full_report(self, owner: str):
+        """Envia relatório completo de todos os contatos."""
+        contacts = self.memory.get("contacts", {})
+        if not contacts:
+            await self.evolution.send_text(owner, "📭 Nenhum contato na memória.")
+            return
+        
+        lines = [f"📊 *RELATÓRIO COMPLETO* ({len(contacts)} contatos)\n"]
+        
+        for number, contact in contacts.items():
+            prof = contact.get("profile", {})
+            nome = prof.get("nome") or "Sem nome"
+            cidade = prof.get("cidade") or "?"
+            total = contact.get("stats", {}).get("total_messages", 0)
+            last = contact.get("stats", {}).get("last_seen", "?")
+            summary = contact.get("summary", "")[:150]
+            
+            lines.append(
+                f"👤 *{nome}* ({number})\n"
+                f"   📍 {cidade} | 💬 {total} msgs | 🕐 {last}\n"
+                f"   📝 {summary or 'Sem resumo'}\n"
+            )
+        
+        # Divide em partes se muito longo
+        full = "\n".join(lines)
+        for part in [full[i:i+3500] for i in range(0, len(full), 3500)]:
+            await self.evolution.send_text(owner, part)
+
+    async def _send_contacts_list(self, owner: str):
+        """Envia lista simples de contatos."""
+        contacts = self.memory.get("contacts", {})
+        if not contacts:
+            await self.evolution.send_text(owner, "📭 Nenhum contato.")
+            return
+        
+        lines = ["📋 *CONTATOS:*\n"]
+        for number, contact in contacts.items():
+            prof = contact.get("profile", {})
+            nome = prof.get("nome") or "Sem nome"
+            cidade = prof.get("cidade") or "?"
+            total = contact.get("stats", {}).get("total_messages", 0)
+            lines.append(f"• {nome} ({number}) — {cidade} — {total} msgs")
+        
+        await self.evolution.send_text(owner, "\n".join(lines))
+
+    async def _send_contact_report(self, owner: str, target: str):
+        """Envia relatório detalhado de um contato específico."""
+        contacts = self.memory.get("contacts", {})
+        # Busca por número ou nome
+        contact = None
+        for num, c in contacts.items():
+            if num == target or c.get("profile", {}).get("nome", "").lower() == target.lower():
+                contact = c
+                break
+        
+        if not contact:
+            await self.evolution.send_text(owner, f"❌ Contato '{target}' não encontrado.")
+            return
+        
+        prof = contact.get("profile", {})
+        nome = prof.get("nome") or "Sem nome"
+        
+        lines = [
+            f"👤 *{nome}* ({target})",
+            f"📍 Cidade: {prof.get('cidade') or '?'}",
+            f"💼 Trabalho: {prof.get('trabalho') or '?'}",
+            f"❤️ Relacionamento: {prof.get('relacionamento') or '?'}",
+            f"👨‍👩‍👧 Família: {prof.get('familia') or '?'}",
+            f"🎯 Gostos: {', '.join(prof.get('gostos', [])) or '—'}",
+            f"🚫 Não gosta: {', '.join(prof.get('nao_gosta', [])) or '—'}",
+            f"📋 Planos: {', '.join(prof.get('planos', [])) or '—'}",
+            f"⭐ Fatos: {', '.join(prof.get('fatos_importantes', [])) or '—'}",
+            f"",
+            f"📊 *Stats:* {contact.get('stats', {}).get('total_messages', 0)} msgs | "
+            f"Último: {contact.get('stats', {}).get('last_seen', '?')}",
+            f"",
+            f"📝 *Resumo:* {contact.get('summary', 'Sem resumo')}",
+            f"",
+            f"💬 *Últimas mensagens:*",
+        ]
+        
+        msgs = contact.get("messages", [])[-10:]
+        for m in msgs:
+            role = "👤" if m["role"] == "user" else "🤖"
+            text = str(m.get("content", ""))[:200]
+            lines.append(f"{role} {text}")
+        
+        await self.evolution.send_text(owner, "\n".join(lines))
+
     @staticmethod
     def _parse_memory_json(text: str) -> Optional[dict]:
         """Extrai o JSON da resposta do modelo, tolerando cercas markdown."""
@@ -1761,6 +1903,10 @@ Se nada significativo, responda []."""
         # Marca como lida
         await self.evolution.mark_read(info["remote_jid"], info["message_id"])
 
+        # Comandos do dono (funcionam sempre, sem precisar de trigger)
+        if await self._handle_owner_command(info):
+            return
+
         # Verifica trigger
         should_respond, prompt = self._should_respond(info["content"], info)
 
@@ -1774,6 +1920,9 @@ Se nada significativo, responda []."""
 
         if not should_respond:
             return
+
+        # Verifica se é um contato novo e notifica o dono
+        await self._notify_owner_new_contact(info)
 
         # Mídia: baixa, descreve/transcreve e transforma em texto para a IA
         if info.get("media_type"):

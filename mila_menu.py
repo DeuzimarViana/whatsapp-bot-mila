@@ -1212,6 +1212,7 @@ def configure_bot() -> None:
         print(f"  {CYAN}3{RESET} · Ignorar grupos: {'SIM' if env.get('BOT_IGNORE_GROUPS', 'false').lower() == 'true' else 'NÃO'}")
         print(f"  {CYAN}4{RESET} · Modo em grupos: {env.get('BOT_GROUP_MODE', 'mention').upper()}")
         print(f"  {CYAN}5{RESET} · Digitando...: {'ATIVADO' if env.get('BOT_TYPING', 'true').lower() == 'true' else 'DESATIVADO'}")
+        print(f"  {CYAN}6{RESET} · Número do dono: {env.get('OWNER_NUMBER', 'não configurado')}")
         print(f"  {CYAN}0{RESET} · Voltar")
         choice = ask("Escolha")
 
@@ -1240,6 +1241,9 @@ def configure_bot() -> None:
             atual = env.get("BOT_TYPING", "true").lower() == "true"
             env.set("BOT_TYPING", "false" if atual else "true")
             ok(f"Digitando... {'desativado' if atual else 'ativado'}.")
+        elif choice == "6":
+            env.set("OWNER_NUMBER", ask("Número do dono (só dígitos, ex: 5511999999999)", env.get("OWNER_NUMBER", "")))
+            ok("Número do dono atualizado.")
         else:
             fail("Opção inválida.")
             pause()
