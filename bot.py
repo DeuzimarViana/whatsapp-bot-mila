@@ -1930,9 +1930,6 @@ Se nada significativo, responda []."""
         if not should_respond:
             return
 
-        # Verifica se é um contato novo e notifica o dono
-        await self._notify_owner_new_contact(info)
-
         # Mídia: baixa, descreve/transcreve e transforma em texto para a IA
         if info.get("media_type"):
             media_prompt = await self._media_to_prompt(info, caption=prompt)
