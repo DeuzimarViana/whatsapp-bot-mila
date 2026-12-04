@@ -92,6 +92,8 @@ class Config:
     bot_name: str = os.getenv("BOT_NAME", "Assistente IA")
     trigger: str = os.getenv("BOT_TRIGGER", "!ia")
     ignore_groups: bool = os.getenv("BOT_IGNORE_GROUPS", "false").lower() == "true"
+    # Como responder em grupos: "mention" = só @menção/!trigger/reply ao bot | "all" = responde tudo como no privado
+    group_mode: str = os.getenv("BOT_GROUP_MODE", "mention")
 
     # Digitação (presence "composing")
     typing_enabled: bool = os.getenv("BOT_TYPING", "true").lower() == "true"
@@ -1405,21 +1407,35 @@ Se nada significativo, responda []."""
             log.error(f"Erro ao extrair msg: {e}")
             return None
 
-    def _should_respond(self, content: str) -> tuple[bool, str]:
+    def _should_respond(self, content: str, info: dict = None) -> tuple[bool, str]:
         """Verifica se bot deve responder e retorna o prompt limpo."""
         trigger = self.config.trigger.lower()
         content_lower = content.lower()
+        is_group = info.get("is_group", False) if info else False
 
-        # Comando direto: !ia sua mensagem
+        # Comando direto: !mila sua mensagem
         if content_lower.startswith(trigger):
             prompt = content[len(self.config.trigger):].strip()
             return (True, prompt) if prompt else (False, "")
 
-        # Menção em grupo: @bot mensagem
+        # Menção em grupo: @Mila mensagem ou "Mila, ..."
         if self.config.bot_name.lower() in content_lower:
+            # Remove @ e o nome do bot
             prompt = content_lower.replace(self.config.bot_name.lower(), "").strip()
             prompt = prompt.replace("@", "").strip()
+            # Remove pontuação inicial comum (: ,)
+            prompt = prompt.lstrip(": ,")
             return (True, prompt) if prompt else (False, "")
+
+        # Em grupo: se alguém respondeu a uma mensagem DO BOT (quoted do bot)
+        if is_group and info and info.get("quoted"):
+            quoted = info["quoted"]
+            quoted_sender = quoted.get("sender", "").lower()
+            bot_name_lower = self.config.bot_name.lower()
+            # Se a mensagem citada foi enviada pelo bot (nome ou número do bot)
+            if bot_name_lower in quoted_sender or quoted_sender == info.get("number", "").lower():
+                # O usuário está respondendo ao bot
+                return (True, content.strip())
 
         return (False, "")
 
@@ -1746,10 +1762,14 @@ Se nada significativo, responda []."""
         await self.evolution.mark_read(info["remote_jid"], info["message_id"])
 
         # Verifica trigger
-        should_respond, prompt = self._should_respond(info["content"])
+        should_respond, prompt = self._should_respond(info["content"], info)
 
         # No privado, responde qualquer mensagem (sem precisar do gatilho)
         if not should_respond and not info["is_group"]:
+            should_respond, prompt = True, info["content"].strip()
+
+        # Em grupos: modo "all" responde tudo como no privado
+        if not should_respond and info["is_group"] and self.config.group_mode == "all":
             should_respond, prompt = True, info["content"].strip()
 
         if not should_respond:

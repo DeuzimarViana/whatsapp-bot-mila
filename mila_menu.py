@@ -1201,6 +1201,56 @@ def reset_menu() -> None:
             pause()
 
 
+def configure_bot() -> None:
+    """Configura nome, gatilho e comportamento em grupos."""
+    env = get_env()
+    while True:
+        clear()
+        print(f"{BOLD}{PINK}⚙️ Configuração do Bot{RESET}\n")
+        print(f"  {CYAN}1{RESET} · Nome do bot: {env.get('BOT_NAME', 'Mila')}")
+        print(f"  {CYAN}2{RESET} · Gatilho: {env.get('BOT_TRIGGER', '!mila')}")
+        print(f"  {CYAN}3{RESET} · Ignorar grupos: {'SIM' if env.get('BOT_IGNORE_GROUPS', 'false').lower() == 'true' else 'NÃO'}")
+        print(f"  {CYAN}4{RESET} · Modo em grupos: {env.get('BOT_GROUP_MODE', 'mention').upper()}")
+        print(f"  {CYAN}5{RESET} · Digitando...: {'ATIVADO' if env.get('BOT_TYPING', 'true').lower() == 'true' else 'DESATIVADO'}")
+        print(f"  {CYAN}0{RESET} · Voltar")
+        choice = ask("Escolha")
+
+        if choice == "0":
+            return
+        if choice == "1":
+            env.set("BOT_NAME", ask("Nome do bot", env.get("BOT_NAME", "Mila")))
+        elif choice == "2":
+            env.set("BOT_TRIGGER", ask("Gatilho (ex: !mila, !bot)", env.get("BOT_TRIGGER", "!mila")))
+        elif choice == "3":
+            atual = env.get("BOT_IGNORE_GROUPS", "false").lower() == "true"
+            env.set("BOT_IGNORE_GROUPS", "false" if atual else "true")
+            ok(f"Grupos agora {'ignorados' if not atual else 'ativados'}.")
+        elif choice == "4":
+            modo_atual = env.get("BOT_GROUP_MODE", "mention")
+            print(f"\nModos disponíveis:")
+            print(f"  mention = só responde com @menção, {env.get('BOT_TRIGGER', '!mila')} ou resposta ao bot")
+            print(f"  all     = responde TUDO no grupo (igual no privado)")
+            novo = ask(f"Modo [{modo_atual}]", modo_atual).lower()
+            if novo in ("mention", "all"):
+                env.set("BOT_GROUP_MODE", novo)
+                ok(f"Modo em grupos: {novo}")
+            else:
+                fail("Modo inválido. Use 'mention' ou 'all'.")
+        elif choice == "5":
+            atual = env.get("BOT_TYPING", "true").lower() == "true"
+            env.set("BOT_TYPING", "false" if atual else "true")
+            ok(f"Digitando... {'desativado' if atual else 'ativado'}.")
+        else:
+            fail("Opção inválida.")
+            pause()
+            continue
+
+        env.save()
+        if confirm("Reiniciar o bot para aplicar agora?", default=True):
+            restart_bot()
+        pause()
+
+
 # ---------------------------------------------------------------------------
 # Menu principal
 # ---------------------------------------------------------------------------
@@ -1215,9 +1265,10 @@ def main_menu() -> None:
         print(f"  {CYAN}2{RESET} · Modelos de IA")
         print(f"  {CYAN}3{RESET} · Personalidades")
         print(f"  {CYAN}4{RESET} · Mídia (fotos, vídeos, áudios)")
-        print(f"  {CYAN}5{RESET} · Status detalhado")
-        print(f"  {CYAN}6{RESET} · Resetar dados")
-        print(f"  {CYAN}7{RESET} · Reiniciar bot")
+        print(f"  {CYAN}5{RESET} · Configuração do Bot (grupos, gatilho, nome)")
+        print(f"  {CYAN}6{RESET} · Status detalhado")
+        print(f"  {CYAN}7{RESET} · Resetar dados")
+        print(f"  {CYAN}8{RESET} · Reiniciar bot")
         print(f"  {CYAN}0{RESET} · Sair")
 
         choice = ask("Escolha")
@@ -1235,11 +1286,13 @@ def main_menu() -> None:
         elif choice == "4":
             manage_media()
         elif choice == "5":
+            configure_bot()
+        elif choice == "6":
             clear()
             show_status()
-        elif choice == "6":
-            reset_menu()
         elif choice == "7":
+            reset_menu()
+        elif choice == "8":
             restart_bot()
             pause()
         else:
