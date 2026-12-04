@@ -1,6 +1,9 @@
 """
 Índice local de imagens para reconhecimento reverso.
 Usa perceptual hash (dHash) para encontrar imagens similares/iguais.
+Suas duas categorias:
+- mídia enviável (midia/fotos, midia/videos, midia/audios) - a Mila pode enviar
+- persona (midia/persona/fotos, midia/persona/videos) - fotos/vídeos DA Mila
 """
 
 from __future__ import annotations
@@ -22,9 +25,10 @@ THRESHOLD = 8    # distância de Hamming máxima para considerar "mesma" imagem
 @dataclass
 class ImageEntry:
     path: str
-    phash: str  # hex string 64 chars (256 bits)
+    phash: str      # hex string 64 chars (256 bits)
     size: int
     mtime: float
+    category: str   # "midia" ou "persona"
 
 
 class ImageIndex:
@@ -84,7 +88,14 @@ class ImageIndex:
             try:
                 with open(self.index_file, "r", encoding="utf-8") as f:
                     data = json.load(f)
-                self._entries = [ImageEntry(**e) for e in data.get("entries", [])]
+                entries = []
+                for e in data.get("entries", []):
+                    # Compatibilidade com índice antigo (sem category)
+                    if "category" not in e:
+                        # Se path contém "persona", categoria = persona
+                        e["category"] = "persona" if "persona" in e.get("path", "") else "midia"
+                    entries.append(ImageEntry(**e))
+                self._entries = entries
                 self._loaded = True
                 return len(self._entries)
             except Exception:
@@ -97,7 +108,7 @@ class ImageIndex:
         with self._lock:
             try:
                 tmp = self.index_file.with_suffix(".tmp")
-                data = {"version": 1, "entries": [asdict(e) for e in self._entries]}
+                data = {"version": 2, "entries": [asdict(e) for e in self._entries]}
                 with open(tmp, "w", encoding="utf-8") as f:
                     json.dump(data, f, ensure_ascii=False)
                 os.replace(tmp, self.index_file)
@@ -110,17 +121,20 @@ class ImageIndex:
         Returns: (novos, atualizados)"""
         self.load()
         exts = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif", ".bmp", ".tiff"}
+        video_exts = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}
         novos = 0
         atualizados = 0
 
+        # Pastas de mídia enviável (a Mila pode mandar)
         for kind in ("fotos", "videos", "audios"):
             pasta = self.media_dir / kind
             if not pasta.exists():
                 continue
             for img_path in pasta.iterdir():
-                if not img_path.is_file() or img_path.suffix.lower() not in exts:
+                if not img_path.is_file() or img_path.name == ".gitkeep":
                     continue
-                if img_path.name == ".gitkeep":
+                ext = img_path.suffix.lower()
+                if ext not in exts and ext not in video_exts:
                     continue
 
                 stat = img_path.stat()
@@ -137,6 +151,43 @@ class ImageIndex:
                     phash=phash,
                     size=stat.st_size,
                     mtime=stat.st_mtime,
+                    category="midia",
+                )
+                if existente:
+                    self._entries = [e for e in self._entries if e.path != str(img_path)]
+                    self._entries.append(entry)
+                    atualizados += 1
+                else:
+                    self._entries.append(entry)
+                    novos += 1
+
+        # Pastas de persona (fotos/vídeos DA Mila)
+        for kind in ("fotos", "videos"):
+            pasta = self.media_dir / "persona" / kind
+            if not pasta.exists():
+                continue
+            for img_path in pasta.iterdir():
+                if not img_path.is_file() or img_path.name == ".gitkeep":
+                    continue
+                ext = img_path.suffix.lower()
+                if ext not in exts and ext not in video_exts:
+                    continue
+
+                stat = img_path.stat()
+                existente = next((e for e in self._entries if e.path == str(img_path)), None)
+                if existente and not force and abs(existente.mtime - stat.st_mtime) < 0.5:
+                    continue
+
+                phash = self._compute_phash(img_path)
+                if not phash:
+                    continue
+
+                entry = ImageEntry(
+                    path=str(img_path),
+                    phash=phash,
+                    size=stat.st_size,
+                    mtime=stat.st_mtime,
+                    category="persona",
                 )
                 if existente:
                     self._entries = [e for e in self._entries if e.path != str(img_path)]
@@ -177,15 +228,38 @@ class ImageIndex:
                 resultados.append(entry)
         return resultados
 
+    def find_persona_match(self, img_path: Path, threshold: int = THRESHOLD) -> Optional[ImageEntry]:
+        """Busca especificamente por match na categoria 'persona'."""
+        self.load()
+        phash = self._compute_phash(img_path)
+        if not phash:
+            return None
+
+        melhor = None
+        melhor_dist = threshold + 1
+        for entry in self._entries:
+            if entry.category != "persona":
+                continue
+            dist = self._hamming(phash, entry.phash)
+            if dist < melhor_dist:
+                melhor_dist = dist
+                melhor = entry
+        if melhor and melhor_dist <= threshold:
+            return melhor
+        return None
+
     def stats(self) -> dict:
         self.load()
         por_pasta = {}
+        por_categoria = {"midia": 0, "persona": 0}
         for e in self._entries:
             pasta = Path(e.path).parent.name
             por_pasta[pasta] = por_pasta.get(pasta, 0) + 1
+            por_categoria[e.category] = por_categoria.get(e.category, 0) + 1
         return {
             "total": len(self._entries),
             "por_pasta": por_pasta,
+            "por_categoria": por_categoria,
             "arquivo_indice": str(self.index_file),
         }
 
@@ -220,4 +294,20 @@ def recognize_image(img_path: Path) -> Optional[dict]:
         "kind": Path(match.path).parent.name,
         "filename": Path(match.path).name,
         "size": match.size,
+        "category": match.category,
+    }
+
+
+def recognize_persona(img_path: Path) -> Optional[dict]:
+    """Verifica se a imagem corresponde a uma foto/vídeo DA PERSONA (Mila)."""
+    idx = get_image_index()
+    match = idx.find_persona_match(img_path)
+    if not match:
+        return None
+    return {
+        "path": match.path,
+        "kind": Path(match.path).parent.name,
+        "filename": Path(match.path).name,
+        "size": match.size,
+        "category": match.category,
     }

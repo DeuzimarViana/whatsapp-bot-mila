@@ -1197,8 +1197,9 @@ FORMATO EXATO:
         return merged
 
     @staticmethod
-    def _unwrap_message(message: dict) -> dict:
-        """Desembrulha mensagens temporárias, de visualização única etc."""
+    def _unwrap_message(message: dict) -> tuple[dict, bool]:
+        """Desembrulha mensagens temporárias, de visualização única etc.
+        Returns: (mensagem_desembrulhada, é_view_once)"""
         wrappers = (
             "ephemeralMessage",
             "viewOnceMessage",
@@ -1206,26 +1207,29 @@ FORMATO EXATO:
             "viewOnceMessageV2Extension",
             "documentWithCaptionMessage",
         )
+        is_view_once = False
         for _ in range(3):
             if not isinstance(message, dict):
-                return {}
+                return {}, False
             inner = None
             for key in wrappers:
                 value = message.get(key)
                 if isinstance(value, dict):
                     inner = value
+                    if key.startswith("viewOnce") or key == "ephemeralMessage":
+                        is_view_once = True
                     break
             if not inner:
                 break
             message = inner.get("message", inner)
-        return message if isinstance(message, dict) else {}
+        return (message if isinstance(message, dict) else {}), is_view_once
 
     def _extract_message_info(self, data: dict) -> Optional[dict]:
         """Extrai info relevante do webhook."""
         try:
             # Evolution API v2 envia direto no body, mas pode vir em "data" também
             msg = data.get("data", data)  # Tenta "data" primeiro, se não, usa o próprio data
-            message = self._unwrap_message(msg.get("message") or {})
+            message, is_view_once = self._unwrap_message(msg.get("message") or {})
             key = msg.get("key", {})
 
             # Ignora mensagens próprias
@@ -1288,6 +1292,7 @@ FORMATO EXATO:
                 "is_group": is_group,
                 "media_type": media_type,
                 "file_name": file_name,
+                "view_once": is_view_once,
             }
         except Exception as e:
             log.error(f"Erro ao extrair msg: {e}")
@@ -1339,7 +1344,8 @@ FORMATO EXATO:
             "audio": "áudio", "document": "documento",
         }
         label = labels.get(media_type, "arquivo")
-        log.info(f"📎 Processando {label} de {info['sender']}...")
+        view_once_tag = " 👁️ (viewOnce)" if info.get("view_once") else ""
+        log.info(f"📎 Processando {label}{view_once_tag} de {info['sender']}...")
 
         media = await self.evolution.get_media(info["message_id"], info["remote_jid"])
         if not media:
@@ -1365,21 +1371,36 @@ FORMATO EXATO:
         caption_text = f"\nLegenda escrita por ele: {caption}" if caption else ""
 
         if media_type in ("image", "sticker"):
-            # Reconhecimento reverso: verifica se a imagem já está na pasta local
-            rec_info = None
+            # 1) Reconhecimento de PERSONA (fotos/vídeos DA Mila)
+            persona_rec = None
             try:
                 tmp_path = self.media._tmp(suffix)
                 with open(tmp_path, "wb") as f:
                     f.write(raw)
-                rec = recognize_image(Path(tmp_path))
-                if rec:
-                    rec_info = f"[RECONHECIDA: essa imagem já está na pasta {rec['kind']} como '{rec['filename']}']"
+                persona_rec = recognize_persona(Path(tmp_path))
                 try:
                     os.remove(tmp_path)
                 except OSError:
                     pass
             except Exception as e:
-                log.warning(f"⚠️ Falha no reconhecimento de imagem: {e}")
+                log.warning(f"⚠️ Falha no reconhecimento de persona: {e}")
+
+            # 2) Reconhecimento reverso geral (mídia enviável)
+            rec_info = None
+            if not persona_rec:
+                try:
+                    tmp_path = self.media._tmp(suffix)
+                    with open(tmp_path, "wb") as f:
+                        f.write(raw)
+                    rec = recognize_image(Path(tmp_path))
+                    if rec:
+                        rec_info = f"[RECONHECIDA: essa imagem já está na pasta {rec['kind']} como '{rec['filename']}']"
+                    try:
+                        os.remove(tmp_path)
+                    except OSError:
+                        pass
+                except Exception as e:
+                    log.warning(f"⚠️ Falha no reconhecimento de imagem: {e}")
 
             description = await self.media.describe_images([raw], (
                 "Descreva esta imagem em português com detalhes objetivos: o que aparece, "
@@ -1389,6 +1410,20 @@ FORMATO EXATO:
             ))
             description = description or "(não consegui descrever a imagem)"
             kind = "figurinha" if media_type == "sticker" else "foto"
+
+            # Se for foto da persona, injeta instrução especial
+            if persona_rec:
+                persona_text = (
+                    f"\n[PERSONA RECONHECIDA: o usuário mandou uma foto SUA (da Mila)! "
+                    f"Arquivo: {persona_rec['filename']} na pasta persona/{persona_rec['kind']}. "
+                    f"Reaja como quem se reconhece: 'essa sou eu kkk', 'olha eu aí', "
+                    f"'nossa, essa foto é antiga', etc. Seja natural e espontânea.]"
+                )
+                return (
+                    f"[O usuário enviou uma {kind}. Descrição: {description}]"
+                    f"{persona_text}{caption_text}\nReaja naturalmente."
+                )
+
             rec_text = f"\n{rec_info}" if rec_info else ""
             return (
                 f"[O usuário enviou uma {kind}.{rec_text} Descrição do que aparece: {description}]"
