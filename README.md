@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="banner.svg" alt="Mila — Bot de WhatsApp com IA, memória de longo prazo e voz" width="100%">
+</p>
+
 # Mila — Bot de WhatsApp com Evolution API + IA
 
 > Repositório: https://github.com/DeuzimarViana/whatsapp-bot-mila
