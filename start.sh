@@ -82,6 +82,12 @@ docker compose up -d
 echo "⏳ Aguardando serviços ficarem prontos..."
 sleep 10
 
+# Painel sempre visível (a chave está no .env)
+echo ""
+echo "🌐 Painel Evolution API: $EVOLUTION_SERVER_URL/manager"
+echo "   Login: URL $EVOLUTION_SERVER_URL · API Key do .env"
+echo ""
+
 # Verifica se instância existe, senão cria
 echo "🔍 Verificando instância '$EVOLUTION_INSTANCE_NAME'..."
 INSTANCE_EXISTS=$(curl -s -H "apikey: $EVOLUTION_API_KEY" "$EVOLUTION_SERVER_URL/instance/fetchInstances" | jq -r ".[] | select(.name == \"$EVOLUTION_INSTANCE_NAME\") | .name" 2>/dev/null || echo "")
