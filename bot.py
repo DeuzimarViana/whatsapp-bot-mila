@@ -1332,11 +1332,20 @@ Se nada significativo, responda []."""
             content = ""
             media_type = None
             file_name = None
+            quoted_msg = None
+            quoted_stanza_id = None
+            quoted_sender = ""
 
             if "conversation" in message:
                 content = message.get("conversation") or ""
             elif "extendedTextMessage" in message:
-                content = (message.get("extendedTextMessage") or {}).get("text", "")
+                ext = message.get("extendedTextMessage") or {}
+                content = ext.get("text", "")
+                # Extrai mensagem citada (resposta/quoted)
+                context_info = ext.get("contextInfo") or {}
+                quoted_msg = context_info.get("quotedMessage")
+                quoted_stanza_id = context_info.get("stanzaId")
+                quoted_sender = context_info.get("participant") or ""
             elif "imageMessage" in message:
                 media_type = "image"
                 content = (message.get("imageMessage") or {}).get("caption", "")
@@ -1386,6 +1395,11 @@ Se nada significativo, responda []."""
                 "media_type": media_type,
                 "file_name": file_name,
                 "view_once": is_view_once,
+                "quoted": {
+                    "message": quoted_msg,
+                    "stanza_id": quoted_stanza_id,
+                    "sender": quoted_sender.split("@")[0] if quoted_sender else None,
+                } if quoted_msg else None,
             }
         except Exception as e:
             log.error(f"Erro ao extrair msg: {e}")
@@ -1428,6 +1442,33 @@ Se nada significativo, responda []."""
                 os.remove(path)
             except OSError:
                 pass
+
+    @staticmethod
+    def _parse_quoted_message(quoted: dict) -> str:
+        """Extrai texto legível de uma mensagem citada (quoted)."""
+        if not quoted or not isinstance(quoted, dict):
+            return ""
+        # A mensagem citada pode ter vários tipos
+        if "conversation" in quoted:
+            return quoted.get("conversation", "")[:500]
+        if "extendedTextMessage" in quoted:
+            return (quoted.get("extendedTextMessage") or {}).get("text", "")[:500]
+        if "imageMessage" in quoted:
+            cap = (quoted.get("imageMessage") or {}).get("caption", "")
+            return f"[foto] {cap}"[:500] if cap else "[foto]"
+        if "videoMessage" in quoted:
+            cap = (quoted.get("videoMessage") or {}).get("caption", "")
+            return f"[vídeo] {cap}"[:500] if cap else "[vídeo]"
+        if "audioMessage" in quoted:
+            return "[áudio]"
+        if "stickerMessage" in quoted:
+            return "[figurinha]"
+        if "documentMessage" in quoted:
+            doc = quoted.get("documentMessage") or {}
+            cap = doc.get("caption", "")
+            fname = doc.get("fileName", "documento")
+            return f"[documento: {fname}] {cap}"[:500] if cap else f"[documento: {fname}]"
+        return ""
 
     async def _media_to_prompt(self, info: dict, caption: str = "") -> Optional[str]:
         """Baixa a mídia, descreve/transcreve e monta o texto para a IA."""
@@ -1739,6 +1780,19 @@ Se nada significativo, responda []."""
                     log.info(f"🖼️ Pedido de {label}, mas a pasta está vazia")
 
         llm_prompt = prompt
+
+        # Contexto de mensagem citada (resposta/quoted)
+        quoted_info = info.get("quoted")
+        if quoted_info and quoted_info.get("message"):
+            quoted_text = self._parse_quoted_message(quoted_info["message"])
+            quoted_sender = quoted_info.get("sender") or "alguém"
+            if quoted_text:
+                llm_prompt = (
+                    f"{prompt}\n\n"
+                    f"[Contexto: o usuário respondeu a uma mensagem de {quoted_sender}: "
+                    f"\"{quoted_text}\"]"
+                )
+
         if media_kind:
             label = {"fotos": "foto", "videos": "vídeo", "audios": "áudio"}[media_kind]
             article = {"fotos": "uma", "videos": "um", "audios": "um"}[media_kind]
