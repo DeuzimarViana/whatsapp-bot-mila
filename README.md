@@ -28,6 +28,36 @@ Bot de WhatsApp rodando **localmente** com a persona **Mila**, memória de longo
 
 ---
 
+## 📸 Screenshots
+
+### Menu de configuração
+
+Banner, status do bot e opções de APIs, modelos, personas, mídia e reset.
+
+![Menu de configuração](docs/screenshots/menu.png)
+
+### Conversa com a Mila
+
+Respostas curtas e humanas, divididas em várias mensagens com `---`.
+
+![Conversa com a Mila](docs/screenshots/conversa.png)
+
+### Mídia e áudio
+
+A Mila entendendo foto, áudio transcrito pelo Whisper e enviando mídia local.
+
+| Foto / figurinha | Áudio transcrito | Mídia enviada |
+| :---: | :---: | :---: |
+| ![Foto](docs/screenshots/foto.png) | ![Áudio](docs/screenshots/audio.png) | ![Mídia enviada](docs/screenshots/midia-enviada.png) |
+
+### Painel da Evolution API
+
+Instância `mila` com estado `open` em `http://localhost:8080/manager`.
+
+![Painel da Evolution API](docs/screenshots/evolution-manager.png)
+
+---
+
 ## 🏗️ Arquitetura
 
 ```text
@@ -398,3 +428,9 @@ Se o segundo falhar, o problema é rede/firewall, não o bot.
 - Modelo de texto: configurável no menu (`NVIDIA`, `Groq` ou OpenAI-compatível)
 - Modelo de visão: `nvidia/nemotron-3.5-super-vl-120b-a12b` (ou OpenAI)
 - Transcrição: `faster-whisper` (`small`, CPU, int8)
+
+---
+
+## 📄 Licença
+
+Distribuído sob a licença MIT. Veja o arquivo [LICENSE](LICENSE) para mais detalhes.
