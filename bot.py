@@ -32,6 +32,9 @@ logging.basicConfig(
 )
 log = logging.getLogger("whatsapp-bot")
 
+# Evita poluir o log com cada requisição HTTP (o presence é renovado a cada poucos segundos)
+logging.getLogger("httpx").setLevel(logging.WARNING)
+
 
 class LLMProvider(str, Enum):
     GROQ = "groq"
@@ -70,6 +73,10 @@ class Config:
     bot_name: str = os.getenv("BOT_NAME", "Assistente IA")
     trigger: str = os.getenv("BOT_TRIGGER", "!ia")
     ignore_groups: bool = os.getenv("BOT_IGNORE_GROUPS", "false").lower() == "true"
+
+    # Digitação (presence "composing")
+    typing_enabled: bool = os.getenv("BOT_TYPING", "true").lower() == "true"
+    typing_refresh: float = float(os.getenv("BOT_TYPING_REFRESH", "6"))
 
     # Webhook
     webhook_port: int = int(os.getenv("WEBHOOK_PORT", "5000"))
@@ -111,6 +118,18 @@ class EvolutionClient:
             await self.client.post(url, json=payload, headers=self.headers)
             return True
         except httpx.HTTPError:
+            return False
+
+    async def send_presence(self, number: str, presence: str = "composing") -> bool:
+        """Mostra 'digitando...' (composing) ou encerra (paused) no WhatsApp."""
+        url = f"{self.base_url}/chat/sendPresence/{self.config.instance_name}"
+        payload = {"number": number, "presence": presence, "delay": 0}
+        try:
+            resp = await self.client.post(url, json=payload, headers=self.headers)
+            resp.raise_for_status()
+            return True
+        except httpx.HTTPError as e:
+            log.debug(f"Falha ao enviar presença '{presence}': {e}")
             return False
 
     async def get_media(self, message_id: str, remote_jid: str,
@@ -1133,6 +1152,20 @@ FORMATO EXATO:
 
         return None
 
+    def _typing_delay(self, text: str) -> float:
+        """Tempo de 'digitando' proporcional ao tamanho da mensagem."""
+        base = 0.8 + len(text) / 28.0
+        return max(1.2, min(base, 8.0))
+
+    async def _typing_loop(self, target: str, stop: asyncio.Event):
+        """Mantém o status 'digitando...' enquanto a resposta é preparada."""
+        while not stop.is_set():
+            await self.evolution.send_presence(target, "composing")
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=self.config.typing_refresh)
+            except asyncio.TimeoutError:
+                pass
+
     async def handle_message(self, data: dict):
         """Processa mensagem recebida."""
         info = self._extract_message_info(data)
@@ -1189,48 +1222,78 @@ FORMATO EXATO:
             f"{self.system_prompt}\n\n{memory_ctx}" if memory_ctx else self.system_prompt
         )
 
-        # Resposta da IA
-        response = await self.llm.chat(prompt, system_prompt, history)
-
-        # Salva no histórico e atualiza estatísticas
-        now = datetime.now().astimezone().isoformat(timespec="seconds")
-        contact["messages"].append({"role": "user", "content": prompt, "ts": now})
-        contact["messages"].append({"role": "assistant", "content": response, "ts": now})
-        del contact["messages"][:-self.memory_store]
-        contact["stats"]["total_messages"] = int(
-            contact["stats"].get("total_messages", 0)
-        ) + 1
-        contact["stats"]["last_seen"] = now
-        contact["pending"] = int(contact.get("pending", 0)) + 1
-        self._save_memory()
-
-        # A cada N trocas, consolida a memória em background
-        if contact["pending"] >= self.memory_every:
-            self._schedule_consolidation(info["number"])
-
-        # Envia resposta (a personagem separa mensagens com "---")
-        parts = [p.strip() for p in response.split("---") if p.strip()]
-        if not parts:
-            return
-
         prefix = f"@{info['sender']} " if info["is_group"] else ""
         # Grupos e contatos @lid precisam do JID completo; privado comum usa o número
         if info["is_group"] or info["remote_jid"].endswith("@lid"):
             target = info["remote_jid"]
         else:
             target = info["number"]
-        success = True
-        for i, part in enumerate(parts):
-            text = f"{prefix}{part}" if i == 0 else part
-            ok = await self.evolution.send_text(target, text)
-            success = success and ok
-            if i < len(parts) - 1:
-                await asyncio.sleep(1.2)
 
-        if success:
-            log.info(f"✅ Resposta enviada para {info['sender']}")
-        else:
-            log.error(f"❌ Falha ao enviar para {info['sender']}")
+        # Mostra "digitando..." no WhatsApp enquanto a IA pensa e responde
+        typing_stop: Optional[asyncio.Event] = None
+        typing_task: Optional[asyncio.Task] = None
+        typing_started = time.monotonic()
+        if self.config.typing_enabled:
+            typing_stop = asyncio.Event()
+            typing_task = asyncio.create_task(self._typing_loop(target, typing_stop))
+
+        try:
+            # Resposta da IA
+            response = await self.llm.chat(prompt, system_prompt, history)
+
+            # Salva no histórico e atualiza estatísticas
+            now = datetime.now().astimezone().isoformat(timespec="seconds")
+            contact["messages"].append({"role": "user", "content": prompt, "ts": now})
+            contact["messages"].append({"role": "assistant", "content": response, "ts": now})
+            del contact["messages"][:-self.memory_store]
+            contact["stats"]["total_messages"] = int(
+                contact["stats"].get("total_messages", 0)
+            ) + 1
+            contact["stats"]["last_seen"] = now
+            contact["pending"] = int(contact.get("pending", 0)) + 1
+            self._save_memory()
+
+            # A cada N trocas, consolida a memória em background
+            if contact["pending"] >= self.memory_every:
+                self._schedule_consolidation(info["number"])
+
+            # Envia resposta (a personagem separa mensagens com "---")
+            parts = [p.strip() for p in response.split("---") if p.strip()]
+            if not parts:
+                return
+
+            success = True
+            last_sent = typing_started
+            for i, part in enumerate(parts):
+                text = f"{prefix}{part}" if i == 0 else part
+
+                # Tempo natural de digitação (desconta o que a IA já demorou)
+                if self.config.typing_enabled:
+                    wait = self._typing_delay(text) - (time.monotonic() - last_sent)
+                    if wait > 0:
+                        await asyncio.sleep(wait)
+
+                ok = await self.evolution.send_text(target, text)
+                success = success and ok
+                last_sent = time.monotonic()
+
+                if i < len(parts) - 1:
+                    await asyncio.sleep(1.2)
+                    last_sent = time.monotonic()
+
+            if success:
+                log.info(f"✅ Resposta enviada para {info['sender']}")
+            else:
+                log.error(f"❌ Falha ao enviar para {info['sender']}")
+        finally:
+            # Encerra o "digitando..." mesmo em caso de erro
+            if typing_stop is not None and typing_task is not None:
+                typing_stop.set()
+                try:
+                    await asyncio.wait_for(typing_task, timeout=3)
+                except (asyncio.TimeoutError, asyncio.CancelledError):
+                    typing_task.cancel()
+                await self.evolution.send_presence(target, "paused")
 
     def _resolve_webhook_url(self) -> str:
         """Descobre a URL que o container usa para alcançar o bot no host."""

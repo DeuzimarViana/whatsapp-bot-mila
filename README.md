@@ -20,6 +20,7 @@ Bot de WhatsApp rodando **localmente** com a persona **Mila**, memória de longo
 - 📄 **Documentos** — leitura de PDF, TXT, CSV, JSON e imagens enviadas como arquivo.
 - 👁️ **Visualização única** — desembrulha mídia `viewOnce` antes de processar.
 - ✂️ **Respostas divididas** — a persona pode enviar várias mensagens usando `---`.
+- ⌨️ **"Digitando..." realista** — o WhatsApp mostra a Mila digitando enquanto a resposta é preparada.
 - 🐳 **Tudo local** — Evolution API, Postgres e Redis via Docker Compose.
 
 ---
@@ -110,6 +111,8 @@ Na primeira execução:
 | `BOT_NAME` | `Mila` | Nome usado em menções. |
 | `BOT_TRIGGER` | `!mila` | Gatilho para grupos/comandos. |
 | `BOT_IGNORE_GROUPS` | `true` | Ignora grupos por completo. |
+| `BOT_TYPING` | `true` | Mostra "digitando..." no WhatsApp. |
+| `BOT_TYPING_REFRESH` | `6` | Segundos entre cada renovação do "digitando...". |
 | `WEBHOOK_PORT` | `5000` | Porta local do webhook. |
 | `WEBHOOK_URL` | vazio | Força uma URL de webhook específica. |
 | `MEMORY_FILE` | `memory.json` | Arquivo da memória. |
