@@ -881,7 +881,7 @@ EXEMPLOS DE REFERÊNCIA A OUTRAS PESSOAS (estilo, não copie):
 
     def _load_memory(self) -> dict:
         """Carrega memória v2 e migra automaticamente o formato antigo."""
-        memory = {"version": 2, "contacts": {}}
+        memory = {"version": 2, "contacts": {}, "global": {"recent_events": [], "conversation_log": []}}
         try:
             if not os.path.exists(self.memory_file):
                 return memory
@@ -920,7 +920,13 @@ EXEMPLOS DE REFERÊNCIA A OUTRAS PESSOAS (estilo, não copie):
                     contact["pending"] = int(value.get("pending", 0) or 0)
                 memory["contacts"][number] = contact
 
-            log.info(f"🧠 Memória carregada: {len(memory['contacts'])} contato(s)")
+            # Carrega memória global (eventos recentes compartilhados)
+            if isinstance(data.get("global"), dict):
+                global_data = data["global"]
+                memory["global"]["recent_events"] = global_data.get("recent_events", [])[-50:]
+                memory["global"]["conversation_log"] = global_data.get("conversation_log", [])[-100:]
+
+            log.info(f"🧠 Memória carregada: {len(memory['contacts'])} contato(s), {len(memory['global']['recent_events'])} eventos globais")
         except Exception as e:
             log.error(f"Erro ao carregar memória: {e}")
         return memory
@@ -932,6 +938,7 @@ EXEMPLOS DE REFERÊNCIA A OUTRAS PESSOAS (estilo, não copie):
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(self.memory, f, ensure_ascii=False, indent=2)
             os.replace(tmp, self.memory_file)
+            log.debug(f"💾 Memória salva: {len(self.memory.get('contacts', {}))} contatos, {len(self.memory.get('global', {}).get('recent_events', []))} eventos globais")
         except Exception as e:
             log.error(f"Erro ao salvar memória: {e}")
 
@@ -1065,6 +1072,17 @@ EXEMPLOS DE REFERÊNCIA A OUTRAS PESSOAS (estilo, não copie):
             for n in other_names[:8]:
                 lines.append(f"- {n}")
 
+        # Memória global: eventos recentes de OUTROS contatos (não inclui o atual)
+        current_number = contact.get("number", "")
+        global_events = []
+        for ev in self.memory.get("global", {}).get("recent_events", [])[-10:]:
+            if ev.get("contato") and ev.get("evento"):
+                global_events.append(f"- {ev['evento']} ({ev['contato']})")
+        if global_events:
+            lines.append("")
+            lines.append("ACONTECIMENTOS RECENTES COM OUTRAS PESSOAS (você sabe disso, é sua vida):")
+            lines.extend(global_events)
+
         return "\n".join(lines)
 
     def _schedule_consolidation(self, number: str):
@@ -1151,8 +1169,83 @@ FORMATO EXATO:
             contact["stats"].get("consolidations", 0)
         ) + 1
         contact["stats"]["last_seen"] = datetime.now().astimezone().isoformat(timespec="seconds")
+
+        # Atualiza memória global com eventos significativos desta conversa
+        await self._update_global_memory(number, contact, transcript_text)
+
         self._save_memory()
         log.info(f"🧠 Memória consolidada ({number}): perfil + resumo atualizados")
+
+    async def _update_global_memory(self, number: str, contact: dict, transcript: str):
+        """Extrai eventos significativos da conversa e adiciona à memória global compartilhada."""
+        try:
+            nome = contact.get("profile", {}).get("nome") or number
+            perfil_resumido = self._profile_summary(contact.get("profile", {}))
+
+            prompt = f"""Você é o sistema de memória global da Mila.
+Analise esta conversa e extraia APENAS eventos significativos que a Mila deveria saber/lembrar
+como pessoa que conversa com várias pessoas.
+
+EVENTOS SIGNIFICATIVOS (exemplos):
+- Algo importante aconteceu na vida da pessoa (mudança, conquista, problema, saúde, relacionamento)
+- Combinados/futuros encontros marcados
+- Segredos/confidências importantes compartilhados
+- Brigas/conflitos relevantes
+- Descobertas sobre a pessoa (nome, profissão, cidade, família)
+- Pedidos especiais feitos à Mila
+- Mudança de tom/relacionamento com a Mila
+
+NÃO inclua: conversa fiada, piadas, assuntos triviais, elogios genéricos.
+
+CONTATO: {nome} ({perfil_resumido})
+CONVERSA RECENTE:
+{transcript[-3000:]}
+
+Responda APENAS uma lista JSON de strings (máx. 3 itens), cada item = 1 evento significativo.
+Ex.: ["João (SP) marcou de visitar a Mila no fim de semana", "Maria contou que vai se mudar para Portugal"]
+Se nada significativo, responda []."""
+
+            response = await self.llm.chat(prompt, "")
+            parsed = self._parse_memory_json(response)
+            if not parsed and response.strip().startswith("["):
+                try:
+                    parsed = json.loads(response.strip())
+                except:
+                    parsed = []
+
+            if isinstance(parsed, list) and parsed:
+                now = datetime.now().astimezone().isoformat(timespec="seconds")
+                for evento in parsed[:3]:
+                    if isinstance(evento, str) and evento.strip():
+                        self.memory["global"]["recent_events"].append({
+                            "evento": evento.strip(),
+                            "contato": nome,
+                            "timestamp": now,
+                        })
+                        # Também adiciona ao log de conversas
+                        self.memory["global"]["conversation_log"].append({
+                            "contato": nome,
+                            "resumo": evento.strip()[:200],
+                            "timestamp": now,
+                        })
+
+                # Limita tamanho
+                self.memory["global"]["recent_events"] = self.memory["global"]["recent_events"][-50:]
+                self.memory["global"]["conversation_log"] = self.memory["global"]["conversation_log"][-100:]
+
+                log.info(f"🌍 Memória global atualizada: {len(parsed)} evento(s) de {nome}")
+
+        except Exception as e:
+            log.warning(f"⚠️ Falha ao atualizar memória global: {e}")
+
+    def _profile_summary(self, profile: dict) -> str:
+        """Resumo curto do perfil para usar no prompt global."""
+        parts = []
+        for key in ("nome", "cidade", "trabalho", "relacionamento"):
+            val = profile.get(key)
+            if isinstance(val, str) and val.strip():
+                parts.append(f"{key}={val.strip()[:30]}")
+        return ", ".join(parts) if parts else "desconhecido"
 
     @staticmethod
     def _parse_memory_json(text: str) -> Optional[dict]:
