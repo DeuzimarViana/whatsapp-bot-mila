@@ -1,5 +1,7 @@
 # Mila — Bot de WhatsApp com Evolution API + IA
 
+> Repositório: https://github.com/DeuzimarViana/whatsapp-bot-mila
+
 Bot de WhatsApp rodando **localmente** com a persona **Mila**, memória de longo prazo e compreensão de fotos, vídeos, áudios e documentos.
 
 > Testado em Linux Mint com Docker, Evolution API 2.3.8 e NVIDIA API.
@@ -68,7 +70,7 @@ sudo apt install -y docker.io docker-compose-plugin python3 python3-venv \
 
 ```bash
 # 1. Clone o repositório
-git clone <URL_DO_REPO> whatsapp-bot
+git clone https://github.com/DeuzimarViana/whatsapp-bot-mila.git whatsapp-bot
 cd whatsapp-bot
 
 # 2. Configure
