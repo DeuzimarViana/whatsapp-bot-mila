@@ -26,6 +26,7 @@ from dotenv import load_dotenv
 from groq import AsyncGroq
 
 from voice import VoiceProfile, analyze_wav_file
+from image_index import recognize_image, scan_media_index
 
 # Carrega .env
 load_dotenv()
@@ -713,6 +714,20 @@ class WhatsAppBot:
         for kind in ("fotos", "videos", "audios"):
             (self.media_dir / kind).mkdir(parents=True, exist_ok=True)
 
+        # Índice de imagens para reconhecimento reverso
+        self._scan_image_index()
+
+    def _scan_image_index(self):
+        """Escaneia/atualiza o índice perceptual de imagens locais."""
+        try:
+            novos, att = scan_media_index()
+            if novos or att:
+                log.info(f"🖼️ Índice de imagens: {novas} novas, {att} atualizadas")
+            else:
+                log.info("🖼️ Índice de imagens atualizado")
+        except Exception as e:
+            log.warning(f"⚠️ Falha ao escanear índice de imagens: {e}")
+
         # Prompt do sistema - Personagem Camila (Mila)
         self.system_prompt = f"""Você é Camila Ferraz Nogueira, chamada de Mila pelos amigos.
 
@@ -1350,6 +1365,22 @@ FORMATO EXATO:
         caption_text = f"\nLegenda escrita por ele: {caption}" if caption else ""
 
         if media_type in ("image", "sticker"):
+            # Reconhecimento reverso: verifica se a imagem já está na pasta local
+            rec_info = None
+            try:
+                tmp_path = self.media._tmp(suffix)
+                with open(tmp_path, "wb") as f:
+                    f.write(raw)
+                rec = recognize_image(Path(tmp_path))
+                if rec:
+                    rec_info = f"[RECONHECIDA: essa imagem já está na pasta {rec['kind']} como '{rec['filename']}']"
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+            except Exception as e:
+                log.warning(f"⚠️ Falha no reconhecimento de imagem: {e}")
+
             description = await self.media.describe_images([raw], (
                 "Descreva esta imagem em português com detalhes objetivos: o que aparece, "
                 "pessoas (sem identificar), objetos, ambiente, roupas, cores, texto visível "
@@ -1358,8 +1389,9 @@ FORMATO EXATO:
             ))
             description = description or "(não consegui descrever a imagem)"
             kind = "figurinha" if media_type == "sticker" else "foto"
+            rec_text = f"\n{rec_info}" if rec_info else ""
             return (
-                f"[O usuário enviou uma {kind}. Descrição do que aparece: {description}]"
+                f"[O usuário enviou uma {kind}.{rec_text} Descrição do que aparece: {description}]"
                 f"{caption_text}\nReaja a isso naturalmente, como a Mila reagiria."
             )
 

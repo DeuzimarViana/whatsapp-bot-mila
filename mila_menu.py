@@ -1015,6 +1015,27 @@ def clear_media(interactive: bool = True) -> None:
         pause()
 
 
+def reindex_images() -> None:
+    clear()
+    print(f"{BOLD}{PINK}🔄 Reindexar imagens{RESET}")
+    print("Isso recalcula os hashes perceptuais de todas as imagens em midia/")
+    print("para o reconhecimento reverso (quando alguém manda uma foto igual).\n")
+    if not confirm("Continuar?", default=True):
+        return
+    try:
+        from image_index import scan_media_index
+        novos, att = scan_media_index(force=True)
+        ok(f"Índice atualizado: {novos} novas, {att} reindexadas")
+        from image_index import get_image_index
+        stats = get_image_index().stats()
+        print(f"Total no índice: {stats['total']}")
+        for pasta, qtd in stats['por_pasta'].items():
+            print(f"  {pasta}: {qtd}")
+    except Exception as e:
+        fail(f"Erro ao reindexar: {e}")
+    pause()
+
+
 def manage_media() -> None:
     while True:
         clear()
@@ -1028,6 +1049,7 @@ def manage_media() -> None:
         print(f"  {CYAN}2{RESET} · Importar foto/vídeo/áudio")
         print(f"  {CYAN}3{RESET} · Mostrar caminho das pastas")
         print(f"  {CYAN}4{RESET} · Limpar mídias")
+        print(f"  {CYAN}5{RESET} · Reindexar imagens (reconhecimento reverso)")
         print(f"  {CYAN}0{RESET} · Voltar")
         choice = ask("Escolha")
 
@@ -1048,6 +1070,8 @@ def manage_media() -> None:
             pause()
         elif choice == "4":
             clear_media()
+        elif choice == "5":
+            reindex_images()
         else:
             fail("Opção inválida.")
             pause()

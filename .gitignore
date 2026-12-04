@@ -29,6 +29,7 @@ __pycache__/
 midia/fotos/*
 midia/videos/*
 midia/audios/*
+midia/index.json
 !midia/fotos/.gitkeep
 !midia/videos/.gitkeep
 !midia/audios/.gitkeep
