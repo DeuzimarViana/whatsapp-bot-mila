@@ -25,6 +25,8 @@ import httpx
 from dotenv import load_dotenv
 from groq import AsyncGroq
 
+from voice import VoiceProfile, analyze_wav_file
+
 # Carrega .env
 load_dotenv()
 
@@ -78,6 +80,12 @@ class Config:
     whisper_device: str = os.getenv("WHISPER_DEVICE", "cpu")
     whisper_compute: str = os.getenv("WHISPER_COMPUTE_TYPE", "int8")
     whisper_language: str = os.getenv("WHISPER_LANGUAGE", "pt")
+    whisper_beam_size: int = int(os.getenv("WHISPER_BEAM_SIZE", "5"))
+    whisper_preprocess: bool = os.getenv("WHISPER_PREPROCESS", "true").lower() == "true"
+    whisper_initial_prompt: str = os.getenv(
+        "WHISPER_INITIAL_PROMPT", "Conversa informal em português do Brasil."
+    )
+    voice_analysis: bool = os.getenv("VOICE_ANALYSIS", "true").lower() == "true"
 
     # Bot
     bot_name: str = os.getenv("BOT_NAME", "Assistente IA")
@@ -452,6 +460,47 @@ class MediaProcessor:
             log.error(f"Erro na visão ({self.vision_name}): {e}")
             return ""
 
+    def _make_audio_wav(self, audio: bytes, suffix: str) -> Optional[str]:
+        """Converte para WAV 16 kHz mono e aplica uma limpeza leve."""
+        src = self._tmp(suffix)
+        dst = self._tmp(".wav")
+        try:
+            with open(src, "wb") as f:
+                f.write(audio)
+
+            base = [
+                "ffmpeg", "-hide_banner", "-loglevel", "error", "-i", src,
+                "-vn", "-ac", "1", "-ar", "16000",
+            ]
+            filtro = ["-af", "highpass=f=70,dynaudnorm=f=150:g=15"]
+            final = ["-c:a", "pcm_s16le", dst, "-y"]
+
+            cmd = base + (filtro if self.config.whisper_preprocess else []) + final
+            result = self._run(cmd)
+            if result.returncode != 0 and self.config.whisper_preprocess:
+                # Se o filtro falhar em algum formato, tenta sem limpeza
+                result = self._run(base + final)
+            if result.returncode != 0:
+                log.error(f"ffmpeg áudio: {result.stderr[-300:]}")
+                try:
+                    os.remove(dst)
+                except OSError:
+                    pass
+                return None
+            return dst
+        except Exception as e:
+            log.error(f"Erro ao preparar áudio: {e}")
+            try:
+                os.remove(dst)
+            except OSError:
+                pass
+            return None
+        finally:
+            try:
+                os.remove(src)
+            except OSError:
+                pass
+
     async def _load_whisper(self):
         async with self._whisper_lock:
             if self._whisper is None:
@@ -469,30 +518,75 @@ class MediaProcessor:
                 log.info("🎧 Whisper carregado")
         return self._whisper
 
-    async def transcribe(self, audio: bytes, suffix: str = ".ogg") -> str:
-        """Transcreve áudio/voz localmente com Whisper."""
-        path = self._tmp(suffix)
+    async def _transcribe_path(self, path: str) -> str:
+        """Transcreve um arquivo já preparado para 16 kHz."""
         try:
-            with open(path, "wb") as f:
-                f.write(audio)
             model = await self._load_whisper()
             language = self.config.whisper_language or None
+            beam = max(1, self.config.whisper_beam_size)
+            initial = self.config.whisper_initial_prompt or None
 
             def run() -> str:
-                segments, _ = model.transcribe(
-                    path, language=language, beam_size=1, vad_filter=True
+                segments, info = model.transcribe(
+                    path,
+                    language=language,
+                    beam_size=beam,
+                    vad_filter=True,
+                    vad_parameters={
+                        "min_silence_duration_ms": 400,
+                        "speech_pad_ms": 200,
+                    },
+                    condition_on_previous_text=False,
+                    initial_prompt=initial,
+                    temperature=0.0,
                 )
-                return " ".join(s.text.strip() for s in segments).strip()
+                texto = " ".join(s.text.strip() for s in segments).strip()
+                if info and info.language_probability < 0.45:
+                    log.info(
+                        f"🎧 Idioma detectado: {info.language} "
+                        f"({info.language_probability:.0%})"
+                    )
+                return texto
 
             return await asyncio.get_running_loop().run_in_executor(None, run)
         except Exception as e:
             log.error(f"Erro na transcrição: {e}")
             return ""
+
+    async def process_audio(
+        self, audio: bytes, suffix: str = ".ogg"
+    ) -> tuple[str, Optional[VoiceProfile]]:
+        """Transcreve e analisa o perfil da voz com uma única conversão."""
+        loop = asyncio.get_running_loop()
+        wav_path = await loop.run_in_executor(None, self._make_audio_wav, audio, suffix)
+        tmp_path = wav_path
+        analisar = bool(wav_path) and self.config.voice_analysis
+
+        if not tmp_path:
+            tmp_path = self._tmp(suffix)
+            try:
+                with open(tmp_path, "wb") as f:
+                    f.write(audio)
+            except OSError as e:
+                log.error(f"Erro ao salvar áudio temporário: {e}")
+                return "", None
+
+        try:
+            transcript = await self._transcribe_path(tmp_path)
+            profile = None
+            if analisar:
+                profile = await loop.run_in_executor(None, analyze_wav_file, tmp_path)
+            return transcript, profile
         finally:
             try:
-                os.remove(path)
+                os.remove(tmp_path)
             except OSError:
                 pass
+
+    async def transcribe(self, audio: bytes, suffix: str = ".ogg") -> str:
+        """Transcreve áudio/voz localmente com Whisper."""
+        texto, _ = await self.process_audio(audio, suffix)
+        return texto
 
     def _extract_audio(self, video_path: str) -> Optional[bytes]:
         out = self._tmp(".mp3")
@@ -672,6 +766,9 @@ JEITO CARINHOSO (SÓ DEPOIS que a confiança passar, NUNCA na abertura, NUNCA co
 - Termine quase todas com pergunta curta ou desafio leve
 
 SEGURANÇA (SEMPRE):
+- Se a mensagem vier de criança ou adolescente (voz infantil, idade baixa, contexto escolar): converse de forma simples, gentil e adequada à idade. NÃO flerte, NÃO fale de romance, NÃO peça fotos, endereço, escola, dados pessoais ou encontro. Incentive falar com um adulto de confiança.
+- Se a voz indicar mulher adulta: seja simpática e natural, mas SEM flerte e SEM insinuação romântica.
+- Se a voz for ambígua/indefinida, não presuma idade nem gênero; mantenha o papo leve e respeitoso.
 - Se ele disser nome, use natural, sem repetir toda hora
 - Se estiver mal emocionalmente (triste, ansioso, sozinho, sem esperança): acolha calmo, sem piada, incentive apoio real (alguém de confiança ou profissional)
 - Se falar em se machucar/suicídio: acolhimento direto, peça para procurar ajuda AGORA, incentive ficar perto de alguém. Brasil: CVV 188 (24h), SAMU 192
@@ -1247,9 +1344,15 @@ FORMATO EXATO:
                 if description:
                     parts.append(f"Descrição dos quadros: {description}")
             if audio:
-                transcript = await self.media.transcribe(audio, ".mp3")
+                transcript, voice = await self.media.process_audio(audio, ".mp3")
                 if transcript:
                     parts.append(f'Áudio do vídeo transcrito: "{transcript}"')
+                if voice and voice.categoria != "indefinida":
+                    log.info(
+                        f"🗣️ Voz no vídeo: {voice.categoria} "
+                        f"({voice.confianca}) F0~{voice.f0_mediana:.0f} Hz"
+                    )
+                    parts.append(voice.para_prompt())
             if caption:
                 parts.append(f"Legenda: {caption}")
             if not parts:
@@ -1260,12 +1363,27 @@ FORMATO EXATO:
             )
 
         if media_type == "audio":
-            transcript = await self.media.transcribe(raw, suffix)
+            transcript, voice = await self.media.process_audio(raw, suffix)
+            voice_info = ""
+            if voice and voice.categoria != "indefinida":
+                f0 = f" F0~{voice.f0_mediana:.0f} Hz" if voice.f0_mediana else ""
+                log.info(
+                    f"🗣️ Perfil de voz: {voice.categoria} "
+                    f"({voice.confianca}){f0}"
+                )
+                voice_info = " " + voice.para_prompt()
             if transcript:
                 log.info(f"🎤 Áudio transcrito: {transcript[:80]}...")
                 return (
-                    f'[O usuário enviou um áudio. Transcrição: "{transcript}"]'
+                    f'[O usuário enviou um áudio.{voice_info} '
+                    f'Transcrição: "{transcript}"]'
                     "\nReaja a isso naturalmente, como a Mila reagiria."
+                )
+            if voice_info:
+                return (
+                    "[O usuário enviou um áudio, mas não consegui transcrever "
+                    f"o que ele disse.{voice_info}]"
+                    "\nReaja de forma curta e natural."
                 )
             return "[O usuário enviou um áudio, mas não consegui entender/transcrever o que ele disse.]"
 

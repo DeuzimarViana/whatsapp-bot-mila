@@ -448,6 +448,9 @@ def show_status() -> None:
     print(f"  Modelo de texto..: {current_model(env, provider)}")
     print(f"  Modelo de visão..: {env.get('NVIDIA_VISION_MODEL', '—')}")
     print(f"  Whisper..........: {env.get('WHISPER_MODEL', 'small')}")
+    print(f"  Precisão (beam)..: {env.get('WHISPER_BEAM_SIZE', '5')}")
+    print(f"  Limpeza de áudio.: {env.get('WHISPER_PREPROCESS', 'true')}")
+    print(f"  Análise de voz...: {env.get('VOICE_ANALYSIS', 'true')}")
     print(f"  Persona..........: {active_persona_name(env)}")
     print(f"  Trigger..........: {env.get('BOT_TRIGGER', '!mila')}")
     print(f"  Digitando........: {env.get('BOT_TYPING', 'true')}")
@@ -636,6 +639,8 @@ def change_models() -> None:
         print(f"  {CYAN}2{RESET} · Modelo de visão NVIDIA ({env.get('NVIDIA_VISION_MODEL', '—')})")
         print(f"  {CYAN}3{RESET} · Modelo de visão OpenAI ({env.get('OPENAI_VISION_MODEL', '—')})")
         print(f"  {CYAN}4{RESET} · Whisper ({env.get('WHISPER_MODEL', 'small')})")
+        print(f"  {CYAN}5{RESET} · Análise de voz (homem/mulher/criança): "
+              f"{'ativada' if env.get('VOICE_ANALYSIS', 'true').lower() == 'true' else 'desativada'}")
         print(f"  {CYAN}0{RESET} · Voltar")
         choice = ask("Escolha")
 
@@ -661,11 +666,32 @@ def change_models() -> None:
             ))
             env.save()
         elif choice == "4":
-            print(f"{DIM}Opções comuns: tiny, base, small, medium, large-v3{RESET}")
+            print(f"{DIM}Opções: tiny, base, small, medium, large-v3{RESET}")
+            print(f"{DIM}small = rápido. medium/large-v3 entendem melhor crianças e ")
+            print(f"vozes agudas, mas são mais lentos no CPU.{RESET}")
             env.set("WHISPER_MODEL", ask(
                 "Modelo Whisper", env.get("WHISPER_MODEL", "small")
             ))
+            beam = ask(
+                "Precisão (beam size 1-8, maior = mais preciso e lento)",
+                env.get("WHISPER_BEAM_SIZE", "5"),
+            )
+            try:
+                beam = str(max(1, min(8, int(beam))))
+            except ValueError:
+                beam = "5"
+            env.set("WHISPER_BEAM_SIZE", beam)
+            limpar = ask(
+                "Limpar ruído/volume antes de transcrever? (s/n)",
+                "s" if env.get("WHISPER_PREPROCESS", "true").lower() == "true" else "n",
+            )
+            env.set("WHISPER_PREPROCESS", "true" if limpar.lower().startswith("s") else "false")
             env.save()
+        elif choice == "5":
+            atual = env.get("VOICE_ANALYSIS", "true").lower() == "true"
+            env.set("VOICE_ANALYSIS", "false" if atual else "true")
+            env.save()
+            ok(f"Análise de voz {'desativada' if atual else 'ativada'}.")
         else:
             fail("Opção inválida.")
             pause()
