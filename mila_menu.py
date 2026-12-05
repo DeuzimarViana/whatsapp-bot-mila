@@ -796,6 +796,12 @@ def change_models() -> None:
             elif provider == "groq":
                 env.set("GROQ_MODEL", ask("Modelo de texto", env.get("GROQ_MODEL", "")))
             elif provider == "openrouter":
+                print(f"{DIM}Sugestões com RACIOCÍNIO + VISÃO:{RESET}")
+                print(f"  {CYAN}anthropic/claude-3.5-sonnet{RESET}   - raciocínio forte + visão (pago)")
+                print(f"  {CYAN}anthropic/claude-3-opus{RESET}        - raciocínio máximo + visão (pago)")
+                print(f"  {CYAN}google/gemini-1.5-pro{RESET}         - raciocínio bom + visão (pago)")
+                print(f"  {CYAN}openai/gpt-4o{RESET}                  - raciocínio bom + visão (pago)")
+                print(f"  {CYAN}meta-llama/llama-3.2-90b-vision-instruct{RESET} - visão forte (gratuito)")
                 env.set("OPENROUTER_MODEL", ask("Modelo de texto", env.get("OPENROUTER_MODEL", "")))
             else:
                 env.set("OPENAI_MODEL", ask("Modelo de texto", env.get("OPENAI_MODEL", "")))
@@ -807,6 +813,10 @@ def change_models() -> None:
             env.save()
         elif choice == "3":
             if provider == "openrouter":
+                print(f"{DIM}Sugestões de visão com raciocínio:{RESET}")
+                print(f"  {CYAN}anthropic/claude-3.5-sonnet{RESET}   - visão + raciocínio forte (pago)")
+                print(f"  {CYAN}google/gemini-1.5-flash{RESET}       - visão rápida + raciocínio (pago)")
+                print(f"  {CYAN}openai/gpt-4o{RESET}                  - visão + raciocínio (pago)")
                 env.set("OPENROUTER_VISION_MODEL", ask(
                     "Modelo de visão OpenRouter (vazio = usar NVIDIA)",
                     env.get("OPENROUTER_VISION_MODEL", ""),
