@@ -254,6 +254,30 @@ vazio, o bot usa o modelo de visão da NVIDIA.
 > ajustando `OPENROUTER_MODEL`. Modelos "reasoning" podem gastar os tokens em
 > raciocínio; prefira os que respondem direto (como os usados por padrão).
 
+### Fallback automático (quando um modelo falha)
+
+O bot tenta de novo com backoff em `429`/`5xx` e troca de modelo/provider quando precisa:
+
+1. **Modelo principal** do provider ativo.
+2. **`LLM_FALLBACK_MODELS`** — modelos reserva do **mesmo provider**, separados por vírgula.
+   Útil para 402 (sem crédito), 429 e resposta vazia (ex.: modelos "reasoning" que não devolvem texto).
+3. **`LLM_FALLBACK_PROVIDERS`** — providers reserva (ex.: `nvidia,groq`), usados na ordem.
+   Só entram na cadeia se a chave estiver configurada.
+
+Exemplo (`.env` atual, usando OpenRouter free e NVIDIA como reserva):
+
+```env
+LLM_FALLBACK_MODELS=baidu/ernie-5.5-flash-preview:free,particle-ai/particle-1:free
+LLM_FALLBACK_ATTEMPTS=1
+LLM_FALLBACK_PROVIDERS=nvidia
+```
+
+Se tudo falhar, a Mila não manda erro técnico: no privado responde com uma frase natural
+("deu um branco aqui kkkk me manda de novo?") e, em grupo, fica em silêncio.
+
+> Os modelos de fallback são específicos de cada provider — IDs do OpenRouter não
+> funcionam na NVIDIA. Por isso `LLM_FALLBACK_MODELS` vale só para o provider principal.
+
 ---
 
 ## 🧠 Como funciona a memória

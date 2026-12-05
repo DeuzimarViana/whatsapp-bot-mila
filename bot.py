@@ -64,6 +64,8 @@ class Config:
     llm_provider: LLMProvider = LLMProvider(os.getenv("LLM_PROVIDER", "groq").lower())
     # Limite de tokens por resposta
     llm_max_tokens: int = int(os.getenv("LLM_MAX_TOKENS", "2048"))
+    # Providers extras para tentar se o principal falhar (ex.: "nvidia,groq")
+    llm_fallback_providers: str = os.getenv("LLM_FALLBACK_PROVIDERS", "")
 
     # Groq
     groq_api_key: str = os.getenv("GROQ_API_KEY", "")
@@ -390,6 +392,10 @@ class OpenAICompatibleClient:
         self._throttle_lock = asyncio.Lock()
         self._last_request_start = 0.0
         self._min_interval = float(os.getenv("LLM_MIN_INTERVAL", "1.5"))
+        # Modelos de fallback (mesmo provider), separados por vírgula
+        self.fallback_models = [
+            m.strip() for m in os.getenv("LLM_FALLBACK_MODELS", "").split(",") if m.strip()
+        ]
 
     async def _throttle(self):
         async with self._throttle_lock:
@@ -409,23 +415,15 @@ class OpenAICompatibleClient:
                 return None
         return None
 
-    async def chat(self, user_message: str, system_prompt: str = "", history: Optional[list] = None) -> str:
-        messages = []
-        if system_prompt:
-            messages.append({"role": "system", "content": system_prompt})
-        if history:
-            messages.extend(history)
-        messages.append({"role": "user", "content": user_message})
-
+    async def _try_model(self, model: str, messages: list, attempts: int) -> Optional[str]:
+        """Tenta um modelo específico. Retorna o texto ou None (com motivo logado)."""
         payload = {
-            "model": self.model,
+            "model": model,
             "messages": messages,
             "temperature": 0.7,
             "max_tokens": self.config.llm_max_tokens,
             "stream": False
         }
-
-        attempts = int(os.getenv("LLM_MAX_ATTEMPTS", "4"))
         delay = 2.0
         for attempt in range(1, attempts + 1):
             await self._throttle()
@@ -433,22 +431,32 @@ class OpenAICompatibleClient:
                 resp = await self.client.post("/chat/completions", json=payload)
             except (httpx.TimeoutException, httpx.TransportError) as e:
                 if attempt >= attempts:
-                    log.error(f"Erro {self.name} após {attempts} tentativas: {e}")
-                    raise LLMError(f"{self.name}: falha de rede") from e
-                log.warning(f"⏳ {self.name} falha de rede ({e}); retry {attempt}/{attempts} em {delay:.0f}s")
+                    log.warning(f"⚠️ {self.name}/{model}: falha de rede ({e})")
+                    return None
+                log.warning(
+                    f"⏳ {self.name}/{model} falha de rede; "
+                    f"retry {attempt}/{attempts} em {delay:.0f}s"
+                )
                 await asyncio.sleep(delay)
                 delay = min(delay * 2, 20.0)
                 continue
 
+            # 402 = sem crédito: não adianta repetir, troca de modelo/provider
+            if resp.status_code == 402:
+                log.warning(f"💳 {self.name}/{model}: sem crédito (402); trocando de modelo")
+                return None
+
             # 429 (rate limit) e 5xx são passageiros: tenta de novo com backoff
             if resp.status_code == 429 or resp.status_code >= 500:
-                body = resp.text[:300]
                 if attempt >= attempts:
-                    log.error(f"Erro {self.name} ({resp.status_code}) após {attempts} tentativas: {body}")
-                    raise LLMError(f"{self.name} {resp.status_code}")
+                    log.warning(
+                        f"⚠️ {self.name}/{model}: {resp.status_code} após "
+                        f"{attempts} tentativa(s); trocando de modelo"
+                    )
+                    return None
                 wait = self._retry_after(resp) or delay
                 log.warning(
-                    f"⏳ {self.name} {resp.status_code} (limite/instável); "
+                    f"⏳ {self.name}/{model} {resp.status_code} (limite/instável); "
                     f"retry {attempt}/{attempts} em {wait:.0f}s"
                 )
                 await asyncio.sleep(wait)
@@ -465,18 +473,39 @@ class OpenAICompatibleClient:
                     content = message.get("reasoning_content") or ""
                 content = str(content).strip()
                 if not content:
-                    raise LLMError(f"{self.name}: resposta vazia do modelo")
+                    log.warning(f"⚠️ {self.name}/{model}: resposta vazia; trocando de modelo")
+                    return None
                 return content
             except httpx.HTTPStatusError as e:
-                log.error(f"Erro {self.name} ({e.response.status_code}): {e.response.text[:500]}")
-                raise LLMError(f"{self.name} {e.response.status_code}") from e
-            except LLMError:
-                raise
+                log.warning(f"⚠️ {self.name}/{model}: HTTP {e.response.status_code}; trocando de modelo")
+                return None
             except Exception as e:
-                log.error(f"Erro {self.name}: {e}")
-                raise LLMError(f"{self.name}: resposta inválida") from e
+                log.warning(f"⚠️ {self.name}/{model}: resposta inválida ({e}); trocando de modelo")
+                return None
+        return None
 
-        raise LLMError(f"{self.name}: falhou após {attempts} tentativas")
+    async def chat(self, user_message: str, system_prompt: str = "", history: Optional[list] = None) -> str:
+        messages = []
+        if system_prompt:
+            messages.append({"role": "system", "content": system_prompt})
+        if history:
+            messages.extend(history)
+        messages.append({"role": "user", "content": user_message})
+
+        attempts = int(os.getenv("LLM_MAX_ATTEMPTS", "4"))
+        fallback_attempts = int(os.getenv("LLM_FALLBACK_ATTEMPTS", "1"))
+        # Cadeia: modelo principal + fallbacks (sem repetir o principal)
+        chain = [self.model] + [m for m in self.fallback_models if m != self.model]
+
+        for index, model in enumerate(chain):
+            tries = attempts if index == 0 else max(1, fallback_attempts)
+            content = await self._try_model(model, messages, tries)
+            if content is not None:
+                if index > 0:
+                    log.info(f"↪️ Fallback de modelo: respondido por {model}")
+                return content
+
+        raise LLMError(f"{self.name}: todos os modelos falharam ({', '.join(chain)})")
 
     async def close(self):
         await self.client.aclose()
@@ -824,17 +853,17 @@ class MediaProcessor:
                 pass
 
 
-def create_llm_client(config: Config):
-    """Factory para criar cliente LLM baseado no provider."""
-    if config.llm_provider == LLMProvider.GROQ:
+def _create_llm_for_provider(config: Config, provider: LLMProvider):
+    """Cria um cliente para um provider específico (ou levanta ValueError)."""
+    if provider == LLMProvider.GROQ:
         if not config.groq_api_key:
             raise ValueError("GROQ_API_KEY não configurada")
         return GroqClient(config)
-    elif config.llm_provider == LLMProvider.NVIDIA:
+    if provider == LLMProvider.NVIDIA:
         if not config.nvidia_api_key:
             raise ValueError("NVIDIA_API_KEY não configurada")
         return NVIDIAClient(config)
-    elif config.llm_provider == LLMProvider.OPENAI:
+    if provider == LLMProvider.OPENAI:
         if not config.openai_api_key:
             raise ValueError("OPENAI_API_KEY não configurada")
         return OpenAICompatibleClient(
@@ -844,12 +873,76 @@ def create_llm_client(config: Config):
             model=config.openai_model,
             name="OpenAI/compatível",
         )
-    elif config.llm_provider == LLMProvider.OPENROUTER:
+    if provider == LLMProvider.OPENROUTER:
         if not config.openrouter_api_key:
             raise ValueError("OPENROUTER_API_KEY não configurada")
         return OpenRouterClient(config)
-    else:
-        raise ValueError(f"Provider desconhecido: {config.llm_provider}")
+    raise ValueError(f"Provider desconhecido: {provider}")
+
+
+class FallbackLLMClient:
+    """Tenta o provider principal e, se falhar, os fallbacks em ordem."""
+
+    def __init__(self, clients: list):
+        self.clients = clients
+        self.model = getattr(clients[0], "model", "")
+        self.name = " + ".join(getattr(c, "name", type(c).__name__) for c in clients)
+
+    async def chat(self, user_message: str, system_prompt: str = "",
+                   history: Optional[list] = None) -> str:
+        last_error: Optional[Exception] = None
+        for i, client in enumerate(self.clients):
+            try:
+                return await client.chat(user_message, system_prompt, history)
+            except LLMError as e:
+                last_error = e
+                if i < len(self.clients) - 1:
+                    log.warning(
+                        f"↪️ Provider {getattr(client, 'name', '?')} falhou ({e}); "
+                        f"tentando próximo"
+                    )
+        raise last_error or LLMError("Nenhum provider disponível")
+
+    async def close(self):
+        for client in self.clients:
+            try:
+                await client.close()
+            except Exception:
+                pass
+
+
+def create_llm_client(config: Config):
+    """Factory: cliente do provider principal + fallbacks configurados."""
+    primary = _create_llm_for_provider(config, config.llm_provider)
+
+    names = [n.strip().lower() for n in config.llm_fallback_providers.split(",") if n.strip()]
+    clients = [primary]
+    seen = {config.llm_provider.value}
+
+    for name in names:
+        if name in seen:
+            continue
+        try:
+            provider = LLMProvider(name)
+        except ValueError:
+            log.warning(f"⚠️ Provider de fallback inválido: {name}")
+            continue
+        try:
+            client = _create_llm_for_provider(config, provider)
+        except ValueError as e:
+            log.info(f"ℹ️ Fallback provider '{name}' indisponível: {e}")
+            continue
+        # Modelos de fallback são específicos do provider principal
+        if hasattr(client, "fallback_models"):
+            client.fallback_models = []
+        clients.append(client)
+        seen.add(name)
+        log.info(f"🔁 Fallback provider ativo: {name}")
+
+    if len(clients) == 1:
+        return primary
+    log.info(f"🔁 Cadeia de LLM: {' → '.join(c.name for c in clients)}")
+    return FallbackLLMClient(clients)
 
 
 class WhatsAppBot:
