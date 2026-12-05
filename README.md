@@ -290,9 +290,10 @@ Coloque arquivos em `midia/`:
 
 ```text
 midia/
-├── fotos/    jpg, jpeg, png, webp, gif
-├── videos/   mp4, mov, mkv, webm
-└── audios/   mp3, ogg, opus, m4a, aac, wav, flac
+├── fotos/      jpg, jpeg, png, webp, gif
+├── videos/     mp4, mov, mkv, webm
+├── audios/     mp3, ogg, opus, m4a, aac, wav, flac
+└── stickers/   webp, png, jpg, jpeg, gif
 ```
 
 No WhatsApp, peça de forma natural ou use os comandos:
@@ -302,12 +303,13 @@ No WhatsApp, peça de forma natural ou use os comandos:
 | Foto | `!foto` · "me manda uma foto" · "manda uma selfie" |
 | Vídeo | `!video` · "manda um vídeo" |
 | Áudio | `!audio` · "me manda um áudio" |
+| Figurinha | `!fig` · "me manda uma figurinha" · "manda um sticker" |
 
-Em grupos, use o gatilho: `!mila foto`, `!mila video`, `!mila audio`.
+Em grupos, use o gatilho: `!mila foto`, `!mila video`, `!mila audio`, `!mila fig`.
 
 A Mila escolhe um arquivo aleatório (evitando repetir os últimos), usa a persona para
 escrever uma legenda curta e envia. Limite: **16 MB por arquivo**. Áudios são enviados
-como mensagem de voz quando possível.
+como mensagem de voz quando possível. **Figurinhas são convertidas automaticamente para WebP** pelo Evolution API.
 
 Para importar do computador sem mexer em pastas, use `./mila-menu.sh` → **4 · Mídia**.
 O conteúdo de `midia/` fica fora do Git; apenas a estrutura e o README são versionados.
@@ -366,10 +368,11 @@ whatsapp-bot/
 ├── .gitignore           # Protege .env, memory.json, mídia e venv
 ├── README.md
 ├── personas/            # Prompts de personalidade (versionados)
-├── midia/               # Fotos/vídeos/áudios para enviar
+├── midia/               # Fotos/vídeos/áudios/figurinhas para enviar
 │   ├── fotos/
 │   ├── videos/
-│   └── audios/
+│   ├── audios/
+│   └── stickers/
 ├── memory.json          # Gerado em runtime (NÃO comitado)
 ├── .seen_messages.json  # Controle de duplicatas (NÃO comitado)
 ├── backups/             # Backups do menu (NÃO comitado)
@@ -390,8 +393,9 @@ whatsapp-bot/
 | Áudio demora / erro no Whisper | O modelo é baixado na primeira execução. Verifique rede e espaço em disco. Para mais velocidade, use `WHISPER_MODEL=base`. |
 | Vídeo muito grande | O download e o `ffmpeg` podem demorar. Prefira vídeos curtos; o bot usa até 3 quadros. |
 | Memória estranha ou antiga | Use `./mila-menu.sh` → 6 → 1 (zera com backup) ou remova `memory.json`. |
-| A Mila diz que não tem foto | A pasta `midia/fotos` está vazia ou o formato não é aceito. Importe pelo menu (opção 4). |
+| A Mila diz que não tem foto/figurinha | A pasta `midia/fotos` ou `midia/stickers` está vazia ou o formato não é aceito. Importe pelo menu (opção 4). |
 | Mídia não envia | Arquivo maior que 16 MB ou formato fora da lista. Veja o log do bot. |
+| Figurinha não envia | O Evolution API converte para WebP automaticamente. Verifique se o arquivo é imagem válida. |
 | Persona não mudou | Confira `PERSONA_FILE` no `.env` e reinicie o bot (menu → 7). |
 | API compatível retorna 404 | A `OPENAI_BASE_URL` deve terminar em `/v1` e o `OPENAI_MODEL` deve ser um ID válido do provedor. |
 | Áudio vira arquivo em vez de voz | O formato/áudio não foi aceito como PTT; o bot tenta enviar como mídia normal. Prefira `.ogg`/`.opus`. |

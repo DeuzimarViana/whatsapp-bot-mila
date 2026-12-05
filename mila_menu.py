@@ -55,6 +55,7 @@ MEDIA_KINDS = {
     "fotos": "Fotos",
     "videos": "Vídeos",
     "audios": "Áudios",
+    "stickers": "Figurinhas",
 }
 
 

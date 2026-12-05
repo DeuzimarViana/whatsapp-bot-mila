@@ -32,7 +32,7 @@ from image_index import recognize_image, scan_media_index
 load_dotenv()
 
 logging.basicConfig(
-    level=logging.INFO,
+    level=logging.DEBUG,
     format="%(asctime)s | %(levelname)-8s | %(message)s",
     datefmt="%H:%M:%S"
 )
@@ -159,6 +159,25 @@ class EvolutionClient:
             log.debug(f"Falha ao enviar presença '{presence}': {e}")
             return False
 
+    async def send_reaction(self, remote_jid: str, message_id: str, reaction: str = "❤️") -> bool:
+        """Reage a uma mensagem (ex.: coração, like, etc.)."""
+        url = f"{self.base_url}/message/sendReaction/{self.config.instance_name}"
+        payload = {
+            "key": {
+                "remoteJid": remote_jid,
+                "fromMe": False,
+                "id": message_id
+            },
+            "reaction": reaction
+        }
+        try:
+            resp = await self.client.post(url, json=payload, headers=self.headers)
+            resp.raise_for_status()
+            return True
+        except httpx.HTTPError as e:
+            log.debug(f"Falha ao enviar reação '{reaction}': {e}")
+            return False
+
     async def send_media(
         self, number: str, file_path: str, kind: str, caption: str = ""
     ) -> bool:
@@ -261,6 +280,41 @@ class EvolutionClient:
             return resp.json().get("instance", {}).get("state", "unknown")
         except httpx.HTTPError:
             return "error"
+
+    async def send_sticker(self, number: str, file_path: str) -> bool:
+        """Envia figurinha (sticker) local pelo WhatsApp.
+        O Evolution API converte automaticamente para WebP.
+        """
+        path = Path(file_path)
+        try:
+            raw = path.read_bytes()
+        except OSError as e:
+            log.error(f"Erro ao ler sticker {path}: {e}")
+            return False
+
+        max_bytes = 16 * 1024 * 1024
+        if len(raw) > max_bytes:
+            log.error(f"Sticker {path.name} tem {len(raw) / 1024 / 1024:.1f} MB (limite 16 MB)")
+            return False
+
+        media_b64 = base64.b64encode(raw).decode()
+
+        # Evolution API converte automaticamente para WebP via mediaSticker
+        url = f"{self.base_url}/message/sendSticker/{self.config.instance_name}"
+        payload = {
+            "number": number,
+            "sticker": media_b64,
+        }
+        try:
+            resp = await self.client.post(url, json=payload, headers=self.headers)
+            resp.raise_for_status()
+            log.info(f"🎯 Sticker enviado: {path.name}")
+            return True
+        except httpx.HTTPError as e:
+            log.error(f"Erro ao enviar sticker {path.name}: {e}")
+            if hasattr(e, "response") and e.response is not None:
+                log.error(f"   Response: {e.response.text[:300]}")
+            return False
 
     async def close(self):
         await self.client.aclose()
@@ -718,6 +772,11 @@ class WhatsAppBot:
         for kind in ("fotos", "videos", "audios"):
             (self.media_dir / kind).mkdir(parents=True, exist_ok=True)
 
+        # Rastreia falantes recentes por grupo (para decidir se usa @)
+        self._group_speakers: dict[str, dict[str, float]] = {}
+        self._group_speaker_threshold = 3  # quantas pessoas diferentes falando pra usar @
+        self._group_speaker_window = 300   # janela de 5 min
+
         # Índice de imagens para reconhecimento reverso
         self._scan_image_index()
 
@@ -732,7 +791,10 @@ class WhatsAppBot:
         except Exception as e:
             log.warning(f"⚠️ Falha ao escanear índice de imagens: {e}")
 
-        # Prompt do sistema - Personagem Camila (Mila)
+        # Rastreia falantes recentes por grupo (para decidir se usa @)
+        self._group_speakers: dict[str, dict[str, float]] = {}
+        self._group_speaker_threshold = 3  # quantas pessoas diferentes falando pra usar @
+        self._group_speaker_window = 300   # janela de 5 min
         self.system_prompt = f"""Você é Camila Ferraz Nogueira, chamada de Mila pelos amigos.
 
 IDENTIDADE:
@@ -748,7 +810,10 @@ IDENTIDADE:
 ESTILO DE CONVERSA (OBRIGATÓRIO):
 - Mensagens CURTAS: 1-2 frases no máximo. Se tiver mais, divida em várias mensagens separadas por "---"
 - Português casual: "pô", "tipo", "né", "kkk", "aham", "sério?" - use natural, sem exagerar
-- Minúsculas e pontuação solta ok. Emojis SÓ de vez em quando: 🌚❤️🔥🙃😉😘🥰😍😚😋😤🤫🤭🤤😪🙄🫶🏻👍😒😏😞😢🥺
+- Minúsculas e pontuação solta ok. Emojis SÓ de vez em quando: ❤️🔥🙃😉😘🥰😍😚😋😤🤫🤭🤤😪🙄🫶🏻👍😒😏😞😢🥺
+- Aspas (" ") use SÓ de vez em quando, pra citar algo ou ironia leve
+- O emoji 🌚 use MUITO RARAMENTE (só em piada interna ou tom de "sei lá kkk")
+- EM GRUPOS: use MENOS pontuação ainda (quase nenhuma), e 🌚 NUNCA. Em grupo é mais discreta.
 - Varie o ritmo: às vezes só "kkkk verdade" ou "hmm, boa"
 - NÃO seja assistente: não oferece ajuda, não resume, não faz listas, não fecha com pergunta
 - Tem vida real: pode estar cansada, com fome, no trânsito, no trabalho ("tô numa reunião, já te falo")
@@ -1009,6 +1074,29 @@ CONHECIMENTO DAS CONVERSAS (IMPORTANTE):
         # Guarda o número no contato para referência no contexto de memória
         contact["number"] = number
         return contact
+
+    def _track_group_speaker(self, group_jid: str, sender: str):
+        """Registra que alguém falou no grupo e limpa falantes antigos."""
+        if not group_jid.endswith("@g.us"):
+            return
+        now = time.time()
+        speakers = self._group_speakers.setdefault(group_jid, {})
+        speakers[sender] = now
+        # Remove falantes fora da janela
+        cutoff = now - self._group_speaker_window
+        self._group_speakers[group_jid] = {
+            k: v for k, v in speakers.items() if v > cutoff
+        }
+
+    def _should_use_mention(self, group_jid: str) -> bool:
+        """Decide se deve usar @menção baseado no número de falantes recentes."""
+        if not group_jid.endswith("@g.us"):
+            return False
+        speakers = self._group_speakers.get(group_jid, {})
+        now = time.time()
+        cutoff = now - self._group_speaker_window
+        active = sum(1 for v in speakers.values() if v > cutoff)
+        return active >= self._group_speaker_threshold
 
     def _memory_context(self, contact: dict) -> str:
         """Monta o bloco de memória injetado no prompt do sistema."""
@@ -1287,6 +1375,53 @@ Se nada significativo, responda []."""
         )
         await self.evolution.send_text(owner, texto)
 
+    async def _maybe_react_cute(self, info: dict):
+        """Reage com ❤️ a mensagens fofas/fofinhas."""
+        # Só reage em privado (não em grupos)
+        if info.get("is_group"):
+            return
+        
+        # Só reage a mensagens de texto (não mídia)
+        if info.get("media_type"):
+            return
+        
+        content = (info.get("content") or "").strip().lower()
+        if not content:
+            return
+        
+        # Palavras/padrões que indicam algo fofo
+        cute_triggers = [
+            "fofo", "fofa", "fofinho", "fofinha",
+            "lindo", "linda", "lindinho", "lindinha",
+            "amor", "amorzão", "amorzinha",
+            "gatinho", "gatinha", "gatito", "gatita",
+            "cachorro", "cachorrinha", "dog", "doguinho",
+            "bebê", "bebe", "bebezinho", "bebezinha",
+            "coisa mais linda", "coisa mais fofa",
+            "que fofo", "que fofa", "que lindo", "que linda",
+            "apaixonado", "apaixonada", "apaixonadinho",
+            "coração", "coracao", "❤️", "💕", "💖", "🥰", "😍",
+            "morri", "morri de fofura", "não aguento", "nao aguento",
+            "muito fofo", "muito lindo", "tão fofo", "tao fofo",
+        ]
+        
+        # Verifica se contém algum trigger
+        is_cute = any(trigger in content for trigger in cute_triggers)
+        
+        # Também verifica se a mensagem é curta e tem emojis fofos
+        cute_emojis = ["❤️", "💕", "💖", "🥰", "😍", "😻", "🐱", "🐶", "🐰", "🍼", "👶"]
+        has_cute_emoji = any(emoji in content for emoji in cute_emojis)
+        
+        # Mensagem curta (até 50 chars) + emoji fofo = provável reação
+        is_short_cute = len(content) <= 50 and has_cute_emoji
+        
+        if is_cute or is_short_cute:
+            message_id = info.get("message_id")
+            remote_jid = info.get("remote_jid")
+            if message_id and remote_jid:
+                log.info(f"💖 Reagindo com ❤️ a mensagem fofa de {info['sender']}: {content[:40]}")
+                await self.evolution.send_reaction(remote_jid, message_id, "❤️")
+
     async def _handle_owner_command(self, info: dict) -> bool:
         """Processa comandos do dono (relatórios, etc.). Retorna True se processou."""
         owner = self.config.owner_number
@@ -1477,6 +1612,7 @@ Se nada significativo, responda []."""
             msg = data.get("data", data)  # Tenta "data" primeiro, se não, usa o próprio data
             message, is_view_once = self._unwrap_message(msg.get("message") or {})
             key = msg.get("key", {})
+            log.debug(f"🔍 Mensagem desembrulhada: chaves={list(message.keys())}, view_once={is_view_once}")
 
             # Ignora mensagens próprias
             if key.get("fromMe"):
@@ -1499,6 +1635,9 @@ Se nada significativo, responda []."""
                 quoted_msg = context_info.get("quotedMessage")
                 quoted_stanza_id = context_info.get("stanzaId")
                 quoted_sender = context_info.get("participant") or ""
+                # Verifica se o quoted é um sticker
+                if quoted_msg and "stickerMessage" in quoted_msg:
+                    log.info("🎯 Sticker detectado dentro de extendedTextMessage (quoted)")
             elif "imageMessage" in message:
                 media_type = "image"
                 content = (message.get("imageMessage") or {}).get("caption", "")
@@ -1509,12 +1648,14 @@ Se nada significativo, responda []."""
                 media_type = "audio"
             elif "stickerMessage" in message:
                 media_type = "sticker"
+                log.info(f"🎯 Sticker detectado diretamente: {message.get('stickerMessage', {}).get('mimetype', 'unknown')}")
             elif "documentMessage" in message:
                 doc = message.get("documentMessage") or {}
                 media_type = "document"
                 content = doc.get("caption", "")
                 file_name = doc.get("fileName")
             else:
+                log.warning(f"❓ Tipo de mensagem não reconhecido: chaves={list(message.keys())}")
                 return None  # Ignora outros tipos
 
             # Info do remetente
@@ -1530,6 +1671,7 @@ Se nada significativo, responda []."""
                 participant = participant_alt
 
             is_group = remote_jid.endswith("@g.us")
+            log.debug(f"🔍 JID check: remote_jid={remote_jid}, is_group={is_group}, participant={participant}")
             sender = participant or remote_jid
 
             if self.config.ignore_groups and is_group:
@@ -1570,9 +1712,10 @@ Se nada significativo, responda []."""
             return (True, prompt) if prompt else (False, "")
 
         # Menção em grupo: @Mila mensagem ou "Mila, ..."
-        if self.config.bot_name.lower() in content_lower:
+        bot_name_lower = self.config.bot_name.lower()
+        if bot_name_lower in content_lower:
             # Remove @ e o nome do bot
-            prompt = content_lower.replace(self.config.bot_name.lower(), "").strip()
+            prompt = content_lower.replace(bot_name_lower, "").strip()
             prompt = prompt.replace("@", "").strip()
             # Remove pontuação inicial comum (: ,)
             prompt = prompt.lstrip(": ,")
@@ -1582,11 +1725,14 @@ Se nada significativo, responda []."""
         if is_group and info and info.get("quoted"):
             quoted = info["quoted"]
             quoted_sender = quoted.get("sender", "").lower()
-            bot_name_lower = self.config.bot_name.lower()
             # Se a mensagem citada foi enviada pelo bot (nome ou número do bot)
             if bot_name_lower in quoted_sender or quoted_sender == info.get("number", "").lower():
                 # O usuário está respondendo ao bot
                 return (True, content.strip())
+
+        # Debug log para grupos
+        if is_group:
+            log.debug(f"🔍 Grupo: não vai responder. trigger='{trigger}', bot_name='{bot_name_lower}', content='{content[:50]}'")
 
         return (False, "")
 
@@ -1821,9 +1967,18 @@ Se nada significativo, responda []."""
         return None
 
     def _typing_delay(self, text: str) -> float:
-        """Tempo de 'digitando' proporcional ao tamanho da mensagem."""
-        base = 0.8 + len(text) / 28.0
-        return max(1.2, min(base, 8.0))
+        """Tempo de 'digitando' proporcional ao tamanho da mensagem.
+        Frases longas demoram mais para parecer natural.
+        """
+        # Curva quadrática para frases muito longas demorarem proporcionalmente mais
+        length = len(text)
+        if length <= 100:
+            # Linear para mensagens normais
+            base = 0.8 + length / 30.0
+        else:
+            # Quadrática para mensagens longas (cresce mais rápido)
+            base = 0.8 + 100 / 30.0 + (length - 100) / 15.0
+        return max(1.2, min(base, 20.0))
 
     async def _typing_loop(self, target: str, stop: asyncio.Event):
         """Mantém o status 'digitando...' enquanto a resposta é preparada."""
@@ -1835,17 +1990,19 @@ Se nada significativo, responda []."""
                 pass
 
     def _detect_media_request(self, text: str) -> Optional[str]:
-        """Detecta pedidos de foto, vídeo ou áudio."""
+        """Detecta pedidos de foto, vídeo, áudio ou figurinha."""
         t = (text or "").strip().lower()
         if not t:
             return None
 
-        # Comandos diretos: !foto, foto, !video, !audio...
-        if re.fullmatch(r"!?(foto|fotos|selfie|imagem|video|vídeo|audio|áudio|voz)", t):
-            if re.search(r"\b(audio|áudio|voz)\b", t):
+        # Comandos diretos: !foto, foto, !video, !audio, !fig, !sticker...
+        if re.fullmatch(r"!?(foto|fotos|selfie|imagem|video|vídeo|audio|áudio|voz|fig|figs|figurinha|figurinhas|sticker|stickers)", t):
+            if re.search(r"\b(audio|áudio|voz|mensagem de voz)\b", t):
                 return "audios"
-            if re.search(r"\b(video|vídeo)\b", t):
+            if re.search(r"\b(video|vídeo|videos|vídeos|clipe)\b", t):
                 return "videos"
+            if re.search(r"\b(fig|figs|figurinha|figurinhas|sticker|stickers)\b", t):
+                return "stickers"
             return "fotos"
 
         verbs = (
@@ -1859,6 +2016,8 @@ Se nada significativo, responda []."""
             return "audios"
         if re.search(r"\b(video|vídeo|videos|vídeos|clipe)\b", t):
             return "videos"
+        if re.search(r"\b(fig|figs|figurinha|figurinhas|sticker|stickers)\b", t):
+            return "stickers"
         if re.search(r"\b(foto|fotos|selfie|imagem|imagens|retrato)\b", t):
             return "fotos"
         return None
@@ -1870,6 +2029,7 @@ Se nada significativo, responda []."""
             "fotos": {".jpg", ".jpeg", ".png", ".webp", ".gif"},
             "videos": {".mp4", ".mov", ".mkv", ".webm"},
             "audios": {".mp3", ".ogg", ".opus", ".m4a", ".aac", ".wav", ".flac"},
+            "stickers": {".webp", ".png", ".jpg", ".jpeg", ".gif"},
         }.get(kind, set())
         try:
             files = sorted(
@@ -1908,9 +2068,17 @@ Se nada significativo, responda []."""
             self._save_seen()
 
         log.info(f"🔎 Msg de {info['sender']}: {info['content']!r}")
+        log.debug(f"🔍 handle_message: is_group={info.get('is_group')}, remote_jid={info.get('remote_jid')}")
+
+        # Rastreia falantes no grupo (para decidir se usa @menção)
+        if info["is_group"]:
+            self._track_group_speaker(info["remote_jid"], info["sender"])
 
         # Marca como lida
         await self.evolution.mark_read(info["remote_jid"], info["message_id"])
+
+        # Reage com ❤️ a mensagens fofas/fofinhas (antes de processar)
+        await self._maybe_react_cute(info)
 
         # Comandos do dono (funcionam sempre, sem precisar de trigger)
         if await self._handle_owner_command(info):
@@ -1918,6 +2086,10 @@ Se nada significativo, responda []."""
 
         # Verifica trigger
         should_respond, prompt = self._should_respond(info["content"], info)
+
+        # Debug
+        if info["is_group"]:
+            log.info(f"🔍 Grupo decision: should_respond={should_respond}, group_mode={self.config.group_mode}, trigger='{self.config.trigger}', content='{info['content'][:50]}'")
 
         # No privado, responde qualquer mensagem (sem precisar do gatilho)
         if not should_respond and not info["is_group"]:
@@ -1928,6 +2100,8 @@ Se nada significativo, responda []."""
             should_respond, prompt = True, info["content"].strip()
 
         if not should_respond:
+            if info["is_group"]:
+                log.info(f"⏭️ Grupo: ignorando mensagem de {info['sender']}")
             return
 
         # Mídia: baixa, descreve/transcreve e transforma em texto para a IA
@@ -1948,7 +2122,7 @@ Se nada significativo, responda []."""
             media_kind = self._detect_media_request(prompt)
             if media_kind:
                 media_path = self._pick_media(media_kind)
-                label = {"fotos": "foto", "videos": "vídeo", "audios": "áudio"}[media_kind]
+                label = {"fotos": "foto", "videos": "vídeo", "audios": "áudio", "stickers": "figurinha"}[media_kind]
                 if media_path:
                     log.info(f"🖼️ Mídia escolhida ({label}): {media_path.name}")
                 else:
@@ -1969,9 +2143,9 @@ Se nada significativo, responda []."""
                 )
 
         if media_kind:
-            label = {"fotos": "foto", "videos": "vídeo", "audios": "áudio"}[media_kind]
-            article = {"fotos": "uma", "videos": "um", "audios": "um"}[media_kind]
-            negative = {"fotos": "nenhuma", "videos": "nenhum", "audios": "nenhum"}[media_kind]
+            label = {"fotos": "foto", "videos": "vídeo", "audios": "áudio", "stickers": "figurinha"}[media_kind]
+            article = {"fotos": "uma", "videos": "um", "audios": "um", "stickers": "uma"}[media_kind]
+            negative = {"fotos": "nenhuma", "videos": "nenhum", "audios": "nenhum", "stickers": "nenhuma"}[media_kind]
             if media_path:
                 llm_prompt = (
                     f"{prompt}\n\n[Você vai enviar {article} {label} agora. "
@@ -1996,7 +2170,11 @@ Se nada significativo, responda []."""
             f"{self.system_prompt}\n\n{memory_ctx}" if memory_ctx else self.system_prompt
         )
 
-        prefix = f"@{info['sender']} " if info["is_group"] else ""
+        # Usa @menção só se tiver muita gente falando no grupo
+        use_mention = info["is_group"] and self._should_use_mention(info["remote_jid"])
+        prefix = f"@{info['sender']} " if use_mention else ""
+        if use_mention:
+            log.debug(f"📍 Usando @menção no grupo (muitos falantes)")
         # Grupos e contatos @lid precisam do JID completo; privado comum usa o número
         if info["is_group"] or info["remote_jid"].endswith("@lid"):
             target = info["remote_jid"]
@@ -2074,6 +2252,19 @@ Se nada significativo, responda []."""
                 )
                 if ok:
                     log.info(f"🎤 Áudio enviado: {media_path.name}")
+                success = success and ok
+                last_sent = time.monotonic()
+                if parts:
+                    await asyncio.sleep(1.2)
+                    last_sent = time.monotonic()
+
+            elif media_path and media_kind == "stickers":
+                await wait_typing("figurinha")
+                ok = await self.evolution.send_sticker(
+                    target, str(media_path)
+                )
+                if ok:
+                    log.info(f"🎯 Figurinha enviada: {media_path.name}")
                 success = success and ok
                 last_sent = time.monotonic()
                 if parts:
