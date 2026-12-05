@@ -1473,6 +1473,10 @@ class WhatsAppBot:
         self.memory_every = int(os.getenv("MEMORY_CONSOLIDATE_EVERY", "12"))
         # Guarda mensagens suficientes até a próxima consolidação
         self.memory_store = max(self.memory_recent, self.memory_keep + 60)
+
+        # Aprendizado agressivo: aprende mais rápido e de grupos
+        self.aggressive_learning = os.getenv("AGGRESSIVE_LEARNING", "true").lower() == "true"
+        self.learn_from_groups = os.getenv("LEARN_FROM_GROUPS", "true").lower() == "true"
         self.memory = self._load_memory()
         self._consolidating: set[str] = set()
         self._seen_file = os.getenv("SEEN_MESSAGES_FILE", ".seen_messages.json")
@@ -3232,8 +3236,21 @@ Se nada significativo, responda []."""
             self._save_memory()
 
             # A cada N trocas, consolida a memória em background
-            if contact["pending"] >= self.memory_every:
+            # Modo agressivo: consolida mais rápido (metade do threshold)
+            threshold = self.memory_every
+            if self.aggressive_learning:
+                threshold = max(2, threshold // 2)
+            if contact["pending"] >= threshold:
                 self._schedule_consolidation(info["number"])
+
+            # Aprende também em grupos se habilitado
+            if self.learn_from_groups and info.get("is_group"):
+                # Consolida também o "contato grupo" para saber dinâmica do grupo
+                group_id = info["remote_jid"]
+                group_contact = self._get_contact(group_id)
+                group_contact["pending"] = int(group_contact.get("pending", 0)) + 1
+                if group_contact["pending"] >= threshold:
+                    self._schedule_consolidation(group_id)
 
             # Envia resposta (a personagem separa mensagens com "---")
             parts = [p.strip() for p in response.split("---") if p.strip()]

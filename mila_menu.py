@@ -490,6 +490,8 @@ def show_status() -> None:
     print(f"  Análise de voz...: {env.get('VOICE_ANALYSIS', 'true')}")
     print(f"  Auto-save fig....: {env.get('AUTO_SAVE_STICKERS', 'true')}")
     print(f"  Censura NSFW.....: {env.get('CENSOR_NSFW', 'false')}")
+    print(f"  Aprend. agressivo: {env.get('AGGRESSIVE_LEARNING', 'true')}")
+    print(f"  Aprende em grupos: {env.get('LEARN_FROM_GROUPS', 'true')}")
     print(f"  Persona..........: {active_persona_name(env)}")
     print(f"  Trigger..........: {env.get('BOT_TRIGGER', '!mila')}")
     print(f"  Digitando........: {env.get('BOT_TYPING', 'true')}")
@@ -776,7 +778,11 @@ def change_models() -> None:
               f"{'ativado' if env.get('AUTO_SAVE_STICKERS', 'true').lower() == 'true' else 'desativado'}")
         print(f"  {CYAN}7{RESET} · Censura NSFW (filtra pornografia em mídias enviadas): "
               f"{'ativada' if env.get('CENSOR_NSFW', 'false').lower() == 'true' else 'desativada'}")
-        print(f"  {CYAN}8{RESET} · Listar modelos disponíveis do provider atual")
+        print(f"  {CYAN}8{RESET} · Aprendizado agressivo (consolida mais rápido): "
+              f"{'ativado' if env.get('AGGRESSIVE_LEARNING', 'true').lower() == 'true' else 'desativado'}")
+        print(f"  {CYAN}9{RESET} · Aprende em grupos (dinâmica/participantes): "
+              f"{'ativado' if env.get('LEARN_FROM_GROUPS', 'true').lower() == 'true' else 'desativado'}")
+        print(f"  {CYAN}10{RESET} · Listar modelos disponíveis do provider atual")
         print(f"  {CYAN}0{RESET} · Voltar")
         choice = ask("Escolha")
 
@@ -849,6 +855,16 @@ def change_models() -> None:
             env.save()
             ok(f"Censura NSFW {'desativada' if atual else 'ativada'}.")
         elif choice == "8":
+            atual = env.get("AGGRESSIVE_LEARNING", "true").lower() == "true"
+            env.set("AGGRESSIVE_LEARNING", "false" if atual else "true")
+            env.save()
+            ok(f"Aprendizado agressivo {'desativado' if atual else 'ativado'}.")
+        elif choice == "9":
+            atual = env.get("LEARN_FROM_GROUPS", "true").lower() == "true"
+            env.set("LEARN_FROM_GROUPS", "false" if atual else "true")
+            env.save()
+            ok(f"Aprendizado em grupos {'desativado' if atual else 'ativado'}.")
+        elif choice == "10":
             base, key, _ = provider_connection(env, provider)
             if not key:
                 warn("Nenhuma API key configurada para o provider atual.")
@@ -862,7 +878,7 @@ def change_models() -> None:
             continue
 
         env = get_env()
-        if choice != "8" and confirm("Reiniciar o bot para aplicar agora?", default=True):
+        if choice not in ("9", "10") and confirm("Reiniciar o bot para aplicar agora?", default=True):
             restart_bot()
         pause()
 
