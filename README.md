@@ -404,6 +404,7 @@ whatsapp-bot/
 | Figurinha não envia | O Evolution API converte para WebP automaticamente. Verifique se o arquivo é imagem válida. |
 | Persona não mudou | Confira `PERSONA_FILE` no `.env` e reinicie o bot (menu → 7). |
 | API compatível retorna 404 | A `OPENAI_BASE_URL` deve terminar em `/v1` e o `OPENAI_MODEL` deve ser um ID válido do provedor. |
+| Erro `429 Too Many Requests` | Limite de requisições do provedor (a NVIDIA gratuita é baixa). O bot já tenta de novo com backoff; reduza a rajada ajustando `LLM_MIN_INTERVAL` (ex.: `2.0`) e `LLM_MAX_ATTEMPTS`. Se persistir, troque o modelo/plano ou use `LLM_PROVIDER=groq`/`openai`. |
 | Áudio vira arquivo em vez de voz | O formato/áudio não foi aceito como PTT; o bot tenta enviar como mídia normal. Prefira `.ogg`/`.opus`. |
 | `GROQ_API_KEY` vazia | Use `LLM_PROVIDER=nvidia` ou configure uma chave Groq válida. |
 | Container `db` unhealthy | Veja `docker compose logs db`; se mudou a senha, recrie o volume com `docker compose down -v`. |

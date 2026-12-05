@@ -42,6 +42,10 @@ log = logging.getLogger("whatsapp-bot")
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
 
+class LLMError(Exception):
+    """Falha ao obter resposta do provedor de LLM (após retries)."""
+
+
 class LLMProvider(str, Enum):
     GROQ = "groq"
     NVIDIA = "nvidia"
@@ -346,7 +350,7 @@ class GroqClient:
             return completion.choices[0].message.content.strip()
         except Exception as e:
             log.error(f"Erro Groq: {e}")
-            return "❌ Erro ao processar com IA (Groq). Tente novamente."
+            raise LLMError(f"Groq: {e}") from e
 
     async def close(self):
         pass
@@ -368,6 +372,28 @@ class OpenAICompatibleClient:
             },
             timeout=90.0
         )
+        # Espaça o início das requisições para evitar 429 em rajadas
+        self._throttle_lock = asyncio.Lock()
+        self._last_request_start = 0.0
+        self._min_interval = float(os.getenv("LLM_MIN_INTERVAL", "1.5"))
+
+    async def _throttle(self):
+        async with self._throttle_lock:
+            now = time.monotonic()
+            wait = self._min_interval - (now - self._last_request_start)
+            if wait > 0:
+                await asyncio.sleep(wait)
+            self._last_request_start = time.monotonic()
+
+    @staticmethod
+    def _retry_after(resp) -> Optional[float]:
+        val = resp.headers.get("retry-after")
+        if val:
+            try:
+                return max(0.0, min(float(val), 60.0))
+            except (TypeError, ValueError):
+                return None
+        return None
 
     async def chat(self, user_message: str, system_prompt: str = "", history: Optional[list] = None) -> str:
         messages = []
@@ -385,17 +411,48 @@ class OpenAICompatibleClient:
             "stream": False
         }
 
-        try:
-            resp = await self.client.post("/chat/completions", json=payload)
-            resp.raise_for_status()
-            data = resp.json()
-            return data["choices"][0]["message"]["content"].strip()
-        except httpx.HTTPStatusError as e:
-            log.error(f"Erro {self.name} ({e.response.status_code}): {e.response.text[:500]}")
-            return f"❌ Erro {self.name}: {e.response.status_code}"
-        except Exception as e:
-            log.error(f"Erro {self.name}: {e}")
-            return f"❌ Erro ao processar com IA ({self.name}). Tente novamente."
+        attempts = int(os.getenv("LLM_MAX_ATTEMPTS", "4"))
+        delay = 2.0
+        for attempt in range(1, attempts + 1):
+            await self._throttle()
+            try:
+                resp = await self.client.post("/chat/completions", json=payload)
+            except (httpx.TimeoutException, httpx.TransportError) as e:
+                if attempt >= attempts:
+                    log.error(f"Erro {self.name} após {attempts} tentativas: {e}")
+                    raise LLMError(f"{self.name}: falha de rede") from e
+                log.warning(f"⏳ {self.name} falha de rede ({e}); retry {attempt}/{attempts} em {delay:.0f}s")
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 20.0)
+                continue
+
+            # 429 (rate limit) e 5xx são passageiros: tenta de novo com backoff
+            if resp.status_code == 429 or resp.status_code >= 500:
+                body = resp.text[:300]
+                if attempt >= attempts:
+                    log.error(f"Erro {self.name} ({resp.status_code}) após {attempts} tentativas: {body}")
+                    raise LLMError(f"{self.name} {resp.status_code}")
+                wait = self._retry_after(resp) or delay
+                log.warning(
+                    f"⏳ {self.name} {resp.status_code} (limite/instável); "
+                    f"retry {attempt}/{attempts} em {wait:.0f}s"
+                )
+                await asyncio.sleep(wait)
+                delay = min(delay * 2, 30.0)
+                continue
+
+            try:
+                resp.raise_for_status()
+                data = resp.json()
+                return data["choices"][0]["message"]["content"].strip()
+            except httpx.HTTPStatusError as e:
+                log.error(f"Erro {self.name} ({e.response.status_code}): {e.response.text[:500]}")
+                raise LLMError(f"{self.name} {e.response.status_code}") from e
+            except Exception as e:
+                log.error(f"Erro {self.name}: {e}")
+                raise LLMError(f"{self.name}: resposta inválida") from e
+
+        raise LLMError(f"{self.name}: falhou após {attempts} tentativas")
 
     async def close(self):
         await self.client.aclose()
@@ -2227,8 +2284,18 @@ Se nada significativo, responda []."""
             typing_task = asyncio.create_task(self._typing_loop(target, typing_stop))
 
         try:
-            # Resposta da IA
-            response = await self.llm.chat(llm_prompt, system_prompt, history)
+            # Resposta da IA (com retry interno; LLMError se falhar de vez)
+            try:
+                response = await self.llm.chat(llm_prompt, system_prompt, history)
+            except LLMError as e:
+                log.warning(f"⚠️ LLM indisponível para {info['sender']}: {e}")
+                # Não envia texto técnico nem salva no histórico.
+                # Em privado, avisa de leve; em grupo, fica em silêncio.
+                if not info.get("is_group"):
+                    await self.evolution.send_text(
+                        target, "ai, deu um branco aqui kkkk me manda de novo?"
+                    )
+                return
 
             # Salva no histórico e atualiza estatísticas
             now = datetime.now().astimezone().isoformat(timespec="seconds")
