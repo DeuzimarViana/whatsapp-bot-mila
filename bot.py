@@ -32,7 +32,7 @@ from image_index import recognize_image, scan_media_index
 load_dotenv()
 
 logging.basicConfig(
-    level=logging.DEBUG,
+    level=logging.INFO,
     format="%(asctime)s | %(levelname)-8s | %(message)s",
     datefmt="%H:%M:%S"
 )
@@ -87,6 +87,7 @@ class Config:
         "WHISPER_INITIAL_PROMPT", "Conversa informal em português do Brasil."
     )
     voice_analysis: bool = os.getenv("VOICE_ANALYSIS", "true").lower() == "true"
+    auto_save_stickers: bool = os.getenv("AUTO_SAVE_STICKERS", "true").lower() == "true"
 
     # Bot
     bot_name: str = os.getenv("BOT_NAME", "Assistente IA")
@@ -785,7 +786,7 @@ class WhatsAppBot:
         try:
             novos, att = scan_media_index()
             if novos or att:
-                log.info(f"🖼️ Índice de imagens: {novas} novas, {att} atualizadas")
+                log.info(f"🖼️ Índice de imagens: {novos} novas, {att} atualizadas")
             else:
                 log.info("🖼️ Índice de imagens atualizado")
         except Exception as e:
@@ -1422,6 +1423,38 @@ Se nada significativo, responda []."""
                 log.info(f"💖 Reagindo com ❤️ a mensagem fofa de {info['sender']}: {content[:40]}")
                 await self.evolution.send_reaction(remote_jid, message_id, "❤️")
 
+    async def _auto_save_sticker(self, sticker_bytes: bytes):
+        """Salva automaticamente figurinhas recebidas na pasta midia/stickers/."""
+        if not self.config.auto_save_stickers or not sticker_bytes:
+            return
+        try:
+            import hashlib
+            stickers_dir = self.media_dir / "stickers"
+            stickers_dir.mkdir(parents=True, exist_ok=True)
+
+            # Gera hash do conteúdo e evita duplicatas já salvas
+            hash_suffix = hashlib.md5(sticker_bytes).hexdigest()[:8]
+            if any(p.name.endswith(f"_{hash_suffix}.webp") for p in stickers_dir.iterdir()):
+                log.debug(f"♻️ Sticker já salvo (hash {hash_suffix}), ignorando duplicata")
+                return
+
+            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            filename = f"sticker_{timestamp}_{hash_suffix}.webp"
+            filepath = stickers_dir / filename
+
+            # Salva o arquivo
+            filepath.write_bytes(sticker_bytes)
+
+            # Atualiza o índice de imagens
+            try:
+                scan_media_index(force=False)
+            except Exception:
+                pass
+
+            log.info(f"💾 Sticker auto-salvo: {filename} ({len(sticker_bytes)} bytes)")
+        except Exception as e:
+            log.warning(f"⚠️ Falha ao auto-salvar sticker: {e}")
+
     async def _handle_owner_command(self, info: dict) -> bool:
         """Processa comandos do dono (relatórios, etc.). Retorna True se processou."""
         owner = self.config.owner_number
@@ -1818,6 +1851,10 @@ Se nada significativo, responda []."""
         caption_text = f"\nLegenda escrita por ele: {caption}" if caption else ""
 
         if media_type in ("image", "sticker"):
+            # 0) Salva figurinhas recebidas automaticamente
+            if media_type == "sticker":
+                await self._auto_save_sticker(raw)
+
             # 1) Reconhecimento de PERSONA (fotos/vídeos DA Mila)
             persona_rec = None
             try:

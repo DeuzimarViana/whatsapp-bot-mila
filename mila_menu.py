@@ -452,6 +452,7 @@ def show_status() -> None:
     print(f"  Precisão (beam)..: {env.get('WHISPER_BEAM_SIZE', '5')}")
     print(f"  Limpeza de áudio.: {env.get('WHISPER_PREPROCESS', 'true')}")
     print(f"  Análise de voz...: {env.get('VOICE_ANALYSIS', 'true')}")
+    print(f"  Auto-save fig....: {env.get('AUTO_SAVE_STICKERS', 'true')}")
     print(f"  Persona..........: {active_persona_name(env)}")
     print(f"  Trigger..........: {env.get('BOT_TRIGGER', '!mila')}")
     print(f"  Digitando........: {env.get('BOT_TYPING', 'true')}")
@@ -642,6 +643,8 @@ def change_models() -> None:
         print(f"  {CYAN}4{RESET} · Whisper ({env.get('WHISPER_MODEL', 'small')})")
         print(f"  {CYAN}5{RESET} · Análise de voz (homem/mulher/criança): "
               f"{'ativada' if env.get('VOICE_ANALYSIS', 'true').lower() == 'true' else 'desativada'}")
+        print(f"  {CYAN}6{RESET} · Auto-save de figurinhas recebidas: "
+              f"{'ativado' if env.get('AUTO_SAVE_STICKERS', 'true').lower() == 'true' else 'desativado'}")
         print(f"  {CYAN}0{RESET} · Voltar")
         choice = ask("Escolha")
 
@@ -693,6 +696,11 @@ def change_models() -> None:
             env.set("VOICE_ANALYSIS", "false" if atual else "true")
             env.save()
             ok(f"Análise de voz {'desativada' if atual else 'ativada'}.")
+        elif choice == "6":
+            atual = env.get("AUTO_SAVE_STICKERS", "true").lower() == "true"
+            env.set("AUTO_SAVE_STICKERS", "false" if atual else "true")
+            env.save()
+            ok(f"Auto-save de figurinhas {'desativado' if atual else 'ativado'}.")
         else:
             fail("Opção inválida.")
             pause()

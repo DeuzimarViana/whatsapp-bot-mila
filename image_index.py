@@ -126,7 +126,7 @@ class ImageIndex:
         atualizados = 0
 
         # Pastas de mídia enviável (a Mila pode mandar)
-        for kind in ("fotos", "videos", "audios"):
+        for kind in ("fotos", "videos", "audios", "stickers"):
             pasta = self.media_dir / kind
             if not pasta.exists():
                 continue

@@ -311,6 +311,12 @@ A Mila escolhe um arquivo aleatório (evitando repetir os últimos), usa a perso
 escrever uma legenda curta e envia. Limite: **16 MB por arquivo**. Áudios são enviados
 como mensagem de voz quando possível. **Figurinhas são convertidas automaticamente para WebP** pelo Evolution API.
 
+### Figurinhas recebidas (auto-save)
+
+Toda figurinha que alguém manda para a Mila é salva automaticamente em `midia/stickers/`
+(com hash do conteúdo no nome, evitando duplicatas) e já fica disponível para ela reenviar.
+Para desativar, use `AUTO_SAVE_STICKERS=false` no `.env` ou o menu **2 · Modelos → 6**.
+
 Para importar do computador sem mexer em pastas, use `./mila-menu.sh` → **4 · Mídia**.
 O conteúdo de `midia/` fica fora do Git; apenas a estrutura e o README são versionados.
 
