@@ -2427,6 +2427,17 @@ Se nada significativo, responda []."""
             f"{self.system_prompt}\n\n{memory_ctx}" if memory_ctx else self.system_prompt
         )
 
+        # Contexto de grupo: avisa a IA que está num grupo (mesma personalidade, mas ciente do contexto)
+        if info.get("is_group"):
+            group_context = (
+                f"\n\n[CONTEXTO: você está num GRUPO de WhatsApp. "
+                f"O remetente é {info['sender']}. "
+                f"Mantenha sua personalidade normal (casual, kkk, emojis de vez em quando), "
+                f"mas lembre que outras pessoas veem a conversa. "
+                f"Se fizer sentido, use @{info['sender']} para responder direto a ele.]"
+            )
+            system_prompt += group_context
+
         # Usa @menção só se tiver muita gente falando no grupo
         use_mention = info["is_group"] and self._should_use_mention(info["remote_jid"])
         prefix = f"@{info['sender']} " if use_mention else ""
