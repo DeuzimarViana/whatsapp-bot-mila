@@ -2046,6 +2046,22 @@ Se nada significativo, responda []."""
                 media_type = "document"
                 content = doc.get("caption", "")
                 file_name = doc.get("fileName")
+            elif "pollCreationMessage" in message:
+                # Enquete criada no grupo
+                poll = message.get("pollCreationMessage") or {}
+                question = poll.get("name", "")
+                options = [opt.get("optionName", "") for opt in poll.get("options", [])]
+                content = f"[ENQUETE CRIADA] Pergunta: {question}\nOpções: {', '.join(options)}"
+                media_type = "poll"
+                log.info(f"🗳️ Enquete detectada: {question[:50]}...")
+            elif "pollUpdateMessage" in message:
+                # Alguém votou na enquete
+                poll = message.get("pollUpdateMessage") or {}
+                question = poll.get("name", "")
+                selected = [opt.get("optionName", "") for opt in poll.get("options", []) if opt.get("selected")]
+                content = f"[VOTO EM ENQUETE] Enquete: {question}\nOpção escolhida: {', '.join(selected)}"
+                media_type = "poll_vote"
+                log.info(f"🗳️ Voto em enquete detectado: {', '.join(selected)}")
             else:
                 log.warning(f"❓ Tipo de mensagem não reconhecido: chaves={list(message.keys())}")
                 return None  # Ignora outros tipos
@@ -2197,10 +2213,16 @@ Se nada significativo, responda []."""
         labels = {
             "image": "foto", "sticker": "figurinha", "video": "vídeo",
             "audio": "áudio", "document": "documento",
+            "poll": "enquete", "poll_vote": "voto em enquete",
         }
         label = labels.get(media_type, "arquivo")
         view_once_tag = " 👁️ (viewOnce)" if info.get("view_once") else ""
         log.info(f"📎 Processando {label}{view_once_tag} de {info['sender']}...")
+
+        # Polls não precisam baixar mídia - o conteúdo já veio no webhook
+        if media_type in ("poll", "poll_vote"):
+            content = info.get("content", "")
+            return f"[O usuário enviou uma {label}. Conteúdo: {content}]"
 
         media = await self.evolution.get_media(info["message_id"], info["remote_jid"])
         if not media:
