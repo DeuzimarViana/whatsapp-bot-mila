@@ -521,10 +521,11 @@ class EvolutionClient:
         except httpx.HTTPError:
             return False
 
-    async def send_presence(self, number: str, presence: str = "composing") -> bool:
+    async def send_presence(self, remote_jid: str, presence: str = "composing") -> bool:
         """Mostra 'digitando...' (composing) ou encerra (paused) no WhatsApp."""
         url = f"{self.base_url}/chat/sendPresence/{self.config.instance_name}"
-        payload = {"number": number, "presence": presence, "delay": 0}
+        # Evolution API v2 usa remoteJid para sendPresence
+        payload = {"remoteJid": remote_jid, "presence": presence, "delay": 0}
         try:
             resp = await self.client.post(url, json=payload, headers=self.headers)
             resp.raise_for_status()
@@ -2854,10 +2855,10 @@ Se nada significativo, responda []."""
             base = 0.8 + 100 / 30.0 + (length - 100) / 15.0
         return max(1.2, min(base, 20.0))
 
-    async def _typing_loop(self, target: str, stop: asyncio.Event):
+    async def _typing_loop(self, remote_jid: str, stop: asyncio.Event):
         """Mantém o status 'digitando...' enquanto a resposta é preparada."""
         while not stop.is_set():
-            await self.evolution.send_presence(target, "composing")
+            await self.evolution.send_presence(remote_jid, "composing")
             try:
                 await asyncio.wait_for(stop.wait(), timeout=self.config.typing_refresh)
             except asyncio.TimeoutError:
@@ -3197,7 +3198,13 @@ Se nada significativo, responda []."""
         typing_started = time.monotonic()
         if self.config.typing_enabled:
             typing_stop = asyncio.Event()
-            typing_task = asyncio.create_task(self._typing_loop(target, typing_stop))
+            # Para sendPresence, usa remoteJid completo (com @s.whatsapp.net para privado)
+            if info["is_group"] or info["remote_jid"].endswith("@lid"):
+                presence_target = info["remote_jid"]
+            else:
+                presence_target = f"{info['number']}@s.whatsapp.net"
+            typing_stop = asyncio.Event()
+            typing_task = asyncio.create_task(self._typing_loop(presence_target, typing_stop))
 
         try:
             # Resposta da IA (retry + fallback internos)
@@ -3334,7 +3341,12 @@ Se nada significativo, responda []."""
                     await asyncio.wait_for(typing_task, timeout=3)
                 except (asyncio.TimeoutError, asyncio.CancelledError):
                     typing_task.cancel()
-                await self.evolution.send_presence(target, "paused")
+                # Envia paused com o mesmo formato de JID
+                if info["is_group"] or info["remote_jid"].endswith("@lid"):
+                    paused_target = info["remote_jid"]
+                else:
+                    paused_target = f"{info['number']}@s.whatsapp.net"
+                await self.evolution.send_presence(paused_target, "paused")
 
     def _resolve_webhook_url(self) -> str:
         """Descobre a URL que o container usa para alcançar o bot no host."""

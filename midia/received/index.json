@@ -2,6 +2,31 @@
   "version": 2,
   "items": [
     {
+      "id": "a2d5783e2a60",
+      "filename": "a2d5783e2a60_12036341_1796511296.webp",
+      "path": "received/stickers/a2d5783e2a60_12036341_1796511296.webp",
+      "media_type": "sticker",
+      "mimetype": "image/webp",
+      "original_filename": "",
+      "size_bytes": 100158,
+      "sender": "5583921500057",
+      "sender_id": "120363411824621818",
+      "is_group": true,
+      "message_id": "3A1492965C1D77C061F9",
+      "caption": "",
+      "received_at": "2026-12-05T19:54:56-03:00",
+      "width": 512,
+      "height": 512,
+      "format": "WEBP",
+      "description": "",
+      "tags": [],
+      "nsfw": false,
+      "recognized_in_sendable": {
+        "kind": "stickers",
+        "filename": "sticker_20261204_233901_a2d5783e.webp"
+      }
+    },
+    {
       "id": "46b37f1b75be",
       "filename": "46b37f1b75be_12036341_1796510947.webp",
       "path": "received/stickers/46b37f1b75be_12036341_1796510947.webp",
