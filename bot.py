@@ -50,6 +50,7 @@ class LLMProvider(str, Enum):
     GROQ = "groq"
     NVIDIA = "nvidia"
     OPENAI = "openai"
+    OPENROUTER = "openrouter"
 
 
 @dataclass
@@ -61,6 +62,8 @@ class Config:
 
     # LLM Provider
     llm_provider: LLMProvider = LLMProvider(os.getenv("LLM_PROVIDER", "groq").lower())
+    # Limite de tokens por resposta
+    llm_max_tokens: int = int(os.getenv("LLM_MAX_TOKENS", "2048"))
 
     # Groq
     groq_api_key: str = os.getenv("GROQ_API_KEY", "")
@@ -74,11 +77,19 @@ class Config:
         "NVIDIA_VISION_MODEL", "nvidia/nemotron-3.5-super-vl-120b-a12b"
     )
 
-    # OpenAI / qualquer API compatível (OpenRouter, Together, Ollama etc.)
+    # OpenAI / qualquer API compatível (Together, DeepSeek, Ollama etc.)
     openai_api_key: str = os.getenv("OPENAI_API_KEY", "")
     openai_model: str = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
     openai_base_url: str = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1")
     openai_vision_model: str = os.getenv("OPENAI_VISION_MODEL", "")
+
+    # OpenRouter (agrega vários modelos via API compatível com OpenAI)
+    openrouter_api_key: str = os.getenv("OPENROUTER_API_KEY", "")
+    openrouter_model: str = os.getenv("OPENROUTER_MODEL", "openai/gpt-4o-mini")
+    openrouter_base_url: str = os.getenv(
+        "OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1"
+    )
+    openrouter_vision_model: str = os.getenv("OPENROUTER_VISION_MODEL", "")
 
     # Whisper local (transcrição de áudio)
     whisper_model: str = os.getenv("WHISPER_MODEL", "small")
@@ -360,16 +371,19 @@ class OpenAICompatibleClient:
     """Cliente para qualquer API compatível com OpenAI (NVIDIA, OpenAI, OpenRouter...)."""
 
     def __init__(self, config: Config, base_url: str, api_key: str,
-                 model: str, name: str = "API"):
+                 model: str, name: str = "API", extra_headers: Optional[dict] = None):
         self.config = config
         self.model = model
         self.name = name
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        }
+        if extra_headers:
+            headers.update(extra_headers)
         self.client = httpx.AsyncClient(
             base_url=base_url.rstrip("/"),
-            headers={
-                "Authorization": f"Bearer {api_key}",
-                "Content-Type": "application/json"
-            },
+            headers=headers,
             timeout=90.0
         )
         # Espaça o início das requisições para evitar 429 em rajadas
@@ -407,7 +421,7 @@ class OpenAICompatibleClient:
             "model": self.model,
             "messages": messages,
             "temperature": 0.7,
-            "max_tokens": 2048,
+            "max_tokens": self.config.llm_max_tokens,
             "stream": False
         }
 
@@ -444,10 +458,20 @@ class OpenAICompatibleClient:
             try:
                 resp.raise_for_status()
                 data = resp.json()
-                return data["choices"][0]["message"]["content"].strip()
+                message = data["choices"][0]["message"]
+                content = message.get("content")
+                if content is None:
+                    # Alguns modelos (reasoning) devolvem o texto em reasoning_content
+                    content = message.get("reasoning_content") or ""
+                content = str(content).strip()
+                if not content:
+                    raise LLMError(f"{self.name}: resposta vazia do modelo")
+                return content
             except httpx.HTTPStatusError as e:
                 log.error(f"Erro {self.name} ({e.response.status_code}): {e.response.text[:500]}")
                 raise LLMError(f"{self.name} {e.response.status_code}") from e
+            except LLMError:
+                raise
             except Exception as e:
                 log.error(f"Erro {self.name}: {e}")
                 raise LLMError(f"{self.name}: resposta inválida") from e
@@ -471,6 +495,24 @@ class NVIDIAClient(OpenAICompatibleClient):
         )
 
 
+class OpenRouterClient(OpenAICompatibleClient):
+    """Cliente para OpenRouter (API compatível com OpenAI)."""
+
+    def __init__(self, config: Config):
+        super().__init__(
+            config,
+            base_url=config.openrouter_base_url,
+            api_key=config.openrouter_api_key,
+            model=config.openrouter_model,
+            name="OpenRouter",
+            extra_headers={
+                # Recomendados pelo OpenRouter para identificar o app
+                "HTTP-Referer": os.getenv("OPENROUTER_SITE_URL", "https://github.com/DeuzimarViana/whatsapp-bot-mila"),
+                "X-Title": os.getenv("OPENROUTER_APP_NAME", "Mila WhatsApp Bot"),
+            },
+        )
+
+
 class MediaProcessor:
     """Processa mídia recebida: visão (VLM NVIDIA) e áudio (Whisper local)."""
 
@@ -479,8 +521,13 @@ class MediaProcessor:
         self._whisper = None
         self._whisper_lock = asyncio.Lock()
 
-        # Visão: OpenAI/compatível se OPENAI_VISION_MODEL for definido; senão NVIDIA
-        if config.openai_vision_model and config.openai_api_key:
+        # Visão: OpenRouter/OpenAI compatível se configurado; senão NVIDIA
+        if config.openrouter_vision_model and config.openrouter_api_key:
+            base_url = config.openrouter_base_url
+            api_key = config.openrouter_api_key
+            self.vision_model = config.openrouter_vision_model
+            self.vision_name = "OpenRouter"
+        elif config.openai_vision_model and config.openai_api_key:
             base_url = config.openai_base_url
             api_key = config.openai_api_key
             self.vision_model = config.openai_vision_model
@@ -797,6 +844,10 @@ def create_llm_client(config: Config):
             model=config.openai_model,
             name="OpenAI/compatível",
         )
+    elif config.llm_provider == LLMProvider.OPENROUTER:
+        if not config.openrouter_api_key:
+            raise ValueError("OPENROUTER_API_KEY não configurada")
+        return OpenRouterClient(config)
     else:
         raise ValueError(f"Provider desconhecido: {config.llm_provider}")
 
@@ -2556,6 +2607,10 @@ async def main():
         elif config.llm_provider == LLMProvider.OPENAI and not config.openai_api_key:
             log.error("❌ OPENAI_API_KEY não configurada no .env")
             log.info("👉 Use o menu (./mila-menu.sh) para configurar a API.")
+            return
+        elif config.llm_provider == LLMProvider.OPENROUTER and not config.openrouter_api_key:
+            log.error("❌ OPENROUTER_API_KEY não configurada no .env")
+            log.info("👉 Pegue sua key em: https://openrouter.ai/keys")
             return
     except ValueError as e:
         log.error(f"❌ {e}")

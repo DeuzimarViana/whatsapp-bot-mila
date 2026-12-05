@@ -28,7 +28,7 @@ if [ ! -f .env ]; then
     cp .env.example .env
     echo ""
     echo "📝 EDITE o arquivo .env e configure:"
-    echo "   1. LLM_PROVIDER=groq, nvidia ou openai"
+    echo "   1. LLM_PROVIDER=groq, nvidia, openai ou openrouter"
     echo "   2. A API key correspondente"
     echo "   ou use o menu interativo: ./mila-menu.sh"
     echo "   nano .env"
@@ -69,8 +69,16 @@ elif [ "$LLM_PROVIDER" = "openai" ]; then
     fi
     echo "📦 Modelo: ${OPENAI_MODEL:-gpt-4o-mini}"
     echo "🔗 Base URL: ${OPENAI_BASE_URL:-https://api.openai.com/v1}"
+elif [ "$LLM_PROVIDER" = "openrouter" ]; then
+    if [ -z "$OPENROUTER_API_KEY" ] || [ "$OPENROUTER_API_KEY" = "sua_openrouter_api_key_aqui" ]; then
+        echo "❌ OPENROUTER_API_KEY não configurada no .env"
+        echo "👉 Edite o .env ou use ./mila-menu.sh (opção 1 → OpenRouter)"
+        exit 1
+    fi
+    echo "📦 Modelo: ${OPENROUTER_MODEL:-openai/gpt-4o-mini}"
+    echo "🔗 Base URL: ${OPENROUTER_BASE_URL:-https://openrouter.ai/api/v1}"
 else
-    echo "❌ LLM_PROVIDER inválido: $LLM_PROVIDER (use 'groq', 'nvidia' ou 'openai')"
+    echo "❌ LLM_PROVIDER inválido: $LLM_PROVIDER (use 'groq', 'nvidia', 'openai' ou 'openrouter')"
     exit 1
 fi
 

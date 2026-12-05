@@ -49,6 +49,7 @@ PROVIDERS = {
     "nvidia": "NVIDIA",
     "groq": "Groq",
     "openai": "OpenAI / compatível",
+    "openrouter": "OpenRouter",
 }
 
 MEDIA_KINDS = {
@@ -350,7 +351,36 @@ def current_model(env: EnvFile, provider: str) -> str:
         return env.get("GROQ_MODEL", "llama-3.1-70b-versatile")
     if provider == "openai":
         return env.get("OPENAI_MODEL", "gpt-4o-mini")
+    if provider == "openrouter":
+        return env.get("OPENROUTER_MODEL", "openai/gpt-4o-mini")
     return "—"
+
+
+def provider_connection(env: EnvFile, provider: str) -> tuple[str, str, str]:
+    """Retorna (base_url, api_key, model) do provider informado."""
+    if provider == "nvidia":
+        return (
+            env.get("NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1"),
+            env.get("NVIDIA_API_KEY", ""),
+            env.get("NVIDIA_MODEL", ""),
+        )
+    if provider == "groq":
+        return (
+            "https://api.groq.com/openai/v1",
+            env.get("GROQ_API_KEY", ""),
+            env.get("GROQ_MODEL", ""),
+        )
+    if provider == "openrouter":
+        return (
+            env.get("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1"),
+            env.get("OPENROUTER_API_KEY", ""),
+            env.get("OPENROUTER_MODEL", ""),
+        )
+    return (
+        env.get("OPENAI_BASE_URL", "https://api.openai.com/v1"),
+        env.get("OPENAI_API_KEY", ""),
+        env.get("OPENAI_MODEL", ""),
+    )
 
 
 def active_persona_name(env: EnvFile) -> str:
@@ -447,7 +477,13 @@ def show_status() -> None:
     print(f"  Bot..............: {'online' if bot_running() else 'parado'}")
     print(f"  Provider.........: {provider_label(provider)}")
     print(f"  Modelo de texto..: {current_model(env, provider)}")
-    print(f"  Modelo de visão..: {env.get('NVIDIA_VISION_MODEL', '—')}")
+    if provider == "openrouter" and env.get("OPENROUTER_VISION_MODEL"):
+        vision = env.get("OPENROUTER_VISION_MODEL")
+    elif env.get("OPENAI_VISION_MODEL"):
+        vision = env.get("OPENAI_VISION_MODEL")
+    else:
+        vision = env.get("NVIDIA_VISION_MODEL", "—")
+    print(f"  Modelo de visão..: {vision}")
     print(f"  Whisper..........: {env.get('WHISPER_MODEL', 'small')}")
     print(f"  Precisão (beam)..: {env.get('WHISPER_BEAM_SIZE', '5')}")
     print(f"  Limpeza de áudio.: {env.get('WHISPER_PREPROCESS', 'true')}")
@@ -471,6 +507,72 @@ def show_status() -> None:
 # APIs e modelos
 # ---------------------------------------------------------------------------
 
+def fetch_llm_models(base_url: str, api_key: str) -> list[str] | None:
+    """Lista IDs de modelos via GET {base_url}/models (API compatível com OpenAI)."""
+    if not base_url:
+        fail("Base URL vazia; não dá pra listar modelos.")
+        return None
+    url = base_url.rstrip("/") + "/models"
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    request = urllib.request.Request(url, headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(request, timeout=45) as response:
+            data = json.loads(response.read().decode())
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode(errors="replace")[:300]
+        fail(f"HTTP {exc.code} ao listar modelos: {detail}")
+        return None
+    except Exception as exc:
+        fail(f"Falha ao listar modelos: {exc}")
+        return None
+
+    items = data.get("data", data) if isinstance(data, dict) else data
+    models: list[str] = []
+    if isinstance(items, list):
+        for item in items:
+            if isinstance(item, dict):
+                mid = item.get("id") or item.get("name")
+            else:
+                mid = str(item)
+            if mid:
+                models.append(str(mid))
+    return sorted(set(models))
+
+
+def show_llm_models(base_url: str, api_key: str, filter_text: str = "",
+                    limit: int = 80) -> list[str] | None:
+    """Busca e imprime os modelos disponíveis, com filtro opcional."""
+    models = fetch_llm_models(base_url, api_key)
+    if models is None:
+        return None
+    if filter_text:
+        needle = filter_text.lower()
+        models = [m for m in models if needle in m.lower()]
+    if not models:
+        warn("Nenhum modelo encontrado.")
+        return []
+    print(f"\n{BOLD}{len(models)} modelo(s) disponível(is){RESET}"
+          f"{DIM} (mostrando até {limit}){RESET}")
+    for mid in models[:limit]:
+        print(f"  · {mid}")
+    if len(models) > limit:
+        print(f"{DIM}  ... e mais {len(models) - limit}. "
+              f"Use um filtro para refinar.{RESET}")
+    return models
+
+
+def maybe_list_models(base_url: str, api_key: str) -> None:
+    """Oferece listar modelos logo após informar a API."""
+    if not api_key:
+        return
+    if not confirm("Listar os modelos disponíveis agora?", default=True):
+        return
+    filt = ask("Filtrar por nome (Enter = mostrar todos)", "")
+    show_llm_models(base_url, api_key, filt.strip())
+
+
 def collect_provider_config(env: EnvFile, provider: str) -> dict[str, str]:
     values: dict[str, str] = {"LLM_PROVIDER": provider}
 
@@ -483,6 +585,7 @@ def collect_provider_config(env: EnvFile, provider: str) -> dict[str, str]:
         values["NVIDIA_BASE_URL"] = ask(
             "Base URL", env.get("NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1")
         )
+        maybe_list_models(values["NVIDIA_BASE_URL"], values["NVIDIA_API_KEY"])
         values["NVIDIA_MODEL"] = ask(
             "Modelo de texto", env.get("NVIDIA_MODEL", "nvidia/nemotron-3-ultra-550b-a55b")
         )
@@ -499,6 +602,7 @@ def collect_provider_config(env: EnvFile, provider: str) -> dict[str, str]:
         values["GROQ_API_KEY"] = ask_secret(
             "GROQ_API_KEY", env.get("GROQ_API_KEY", "")
         )
+        maybe_list_models("https://api.groq.com/openai/v1", values["GROQ_API_KEY"])
         values["GROQ_MODEL"] = ask(
             "Modelo de texto", env.get("GROQ_MODEL", "llama-3.1-70b-versatile")
         )
@@ -506,16 +610,39 @@ def collect_provider_config(env: EnvFile, provider: str) -> dict[str, str]:
         test_url = "https://api.groq.com/openai/v1"
         test_model = values["GROQ_MODEL"]
 
+    elif provider == "openrouter":
+        print(f"\n{BOLD}Configuração OpenRouter{RESET}")
+        print(f"{DIM}Chave em https://openrouter.ai/keys{RESET}")
+        print(f"{DIM}Os IDs têm formato 'provedor/modelo', ex.: openai/gpt-4o-mini{RESET}\n")
+        values["OPENROUTER_API_KEY"] = ask_secret(
+            "OPENROUTER_API_KEY", env.get("OPENROUTER_API_KEY", "")
+        )
+        values["OPENROUTER_BASE_URL"] = ask(
+            "Base URL", env.get("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1")
+        )
+        maybe_list_models(values["OPENROUTER_BASE_URL"], values["OPENROUTER_API_KEY"])
+        values["OPENROUTER_MODEL"] = ask(
+            "Modelo de texto", env.get("OPENROUTER_MODEL", "openai/gpt-4o-mini")
+        )
+        values["OPENROUTER_VISION_MODEL"] = ask(
+            "Modelo de visão (opcional, Enter para usar NVIDIA)",
+            env.get("OPENROUTER_VISION_MODEL", ""),
+        )
+        test_key = values["OPENROUTER_API_KEY"]
+        test_url = values["OPENROUTER_BASE_URL"]
+        test_model = values["OPENROUTER_MODEL"]
+
     else:
         print(f"\n{BOLD}Configuração OpenAI / API compatível{RESET}")
-        print(f"{DIM}Serve para OpenAI, OpenRouter, Together, DeepSeek, Ollama etc.{RESET}")
-        print(f"{DIM}Ex.: https://openrouter.ai/api/v1{RESET}\n")
+        print(f"{DIM}Serve para OpenAI, Together, DeepSeek, Ollama etc.{RESET}")
+        print(f"{DIM}Para OpenRouter use a opção própria no menu.{RESET}\n")
         values["OPENAI_API_KEY"] = ask_secret(
             "OPENAI_API_KEY", env.get("OPENAI_API_KEY", "")
         )
         values["OPENAI_BASE_URL"] = ask(
             "Base URL", env.get("OPENAI_BASE_URL", "https://api.openai.com/v1")
         )
+        maybe_list_models(values["OPENAI_BASE_URL"], values["OPENAI_API_KEY"])
         values["OPENAI_MODEL"] = ask(
             "Modelo de texto", env.get("OPENAI_MODEL", "gpt-4o-mini")
         )
@@ -584,37 +711,37 @@ def configure_provider() -> None:
         print(f"Provider atual: {BOLD}{provider_label(current)}{RESET}\n")
         print(f"  {CYAN}1{RESET} · NVIDIA {DIM}(padrão do projeto){RESET}")
         print(f"  {CYAN}2{RESET} · Groq")
-        print(f"  {CYAN}3{RESET} · OpenAI / API compatível {DIM}(OpenRouter, DeepSeek, Ollama...){RESET}")
-        print(f"  {CYAN}4{RESET} · Testar API atual")
+        print(f"  {CYAN}3{RESET} · OpenAI / API compatível {DIM}(DeepSeek, Ollama...){RESET}")
+        print(f"  {CYAN}4{RESET} · OpenRouter {DIM}(vários modelos numa API só){RESET}")
+        print(f"  {CYAN}5{RESET} · Testar API atual")
+        print(f"  {CYAN}6{RESET} · Listar modelos do provider atual")
         print(f"  {CYAN}0{RESET} · Voltar")
         choice = ask("Escolha")
 
         if choice == "0":
             return
-        if choice == "4":
-            provider = env.get("LLM_PROVIDER", "nvidia").lower()
-            if provider == "nvidia":
-                base = env.get("NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1")
-                key = env.get("NVIDIA_API_KEY", "")
-                model = env.get("NVIDIA_MODEL", "")
-            elif provider == "groq":
-                base = "https://api.groq.com/openai/v1"
-                key = env.get("GROQ_API_KEY", "")
-                model = env.get("GROQ_MODEL", "")
-            else:
-                base = env.get("OPENAI_BASE_URL", "https://api.openai.com/v1")
-                key = env.get("OPENAI_API_KEY", "")
-                model = env.get("OPENAI_MODEL", "")
+        if choice == "5":
+            base, key, model = provider_connection(env, current)
             if test_llm_api(base, key, model):
                 ok("API atual está funcionando.")
             pause()
             continue
-        if choice not in ("1", "2", "3"):
+        if choice == "6":
+            base, key, _ = provider_connection(env, current)
+            if not key:
+                warn("Nenhuma API key configurada para o provider atual.")
+                pause()
+                continue
+            filt = ask("Filtrar por nome (Enter = mostrar todos)", "")
+            show_llm_models(base, key, filt.strip())
+            pause()
+            continue
+        if choice not in ("1", "2", "3", "4"):
             fail("Opção inválida.")
             pause()
             continue
 
-        provider = {"1": "nvidia", "2": "groq", "3": "openai"}[choice]
+        provider = {"1": "nvidia", "2": "groq", "3": "openai", "4": "openrouter"}[choice]
         values = collect_provider_config(env, provider)
         if not values:
             info("Configuração cancelada.")
@@ -639,22 +766,28 @@ def change_models() -> None:
         print(f"Provider: {provider_label(provider)}\n")
         print(f"  {CYAN}1{RESET} · Modelo de texto ({current_model(env, provider)})")
         print(f"  {CYAN}2{RESET} · Modelo de visão NVIDIA ({env.get('NVIDIA_VISION_MODEL', '—')})")
-        print(f"  {CYAN}3{RESET} · Modelo de visão OpenAI ({env.get('OPENAI_VISION_MODEL', '—')})")
+        print(f"  {CYAN}3{RESET} · Modelo de visão OpenAI/OpenRouter "
+              f"({env.get('OPENAI_VISION_MODEL') or env.get('OPENROUTER_VISION_MODEL') or '—'})")
         print(f"  {CYAN}4{RESET} · Whisper ({env.get('WHISPER_MODEL', 'small')})")
         print(f"  {CYAN}5{RESET} · Análise de voz (homem/mulher/criança): "
               f"{'ativada' if env.get('VOICE_ANALYSIS', 'true').lower() == 'true' else 'desativada'}")
         print(f"  {CYAN}6{RESET} · Auto-save de figurinhas recebidas: "
               f"{'ativado' if env.get('AUTO_SAVE_STICKERS', 'true').lower() == 'true' else 'desativado'}")
+        print(f"  {CYAN}7{RESET} · Listar modelos disponíveis do provider atual")
         print(f"  {CYAN}0{RESET} · Voltar")
         choice = ask("Escolha")
 
         if choice == "0":
             return
         if choice == "1":
+            base, key, _ = provider_connection(env, provider)
+            maybe_list_models(base, key)
             if provider == "nvidia":
                 env.set("NVIDIA_MODEL", ask("Modelo de texto", env.get("NVIDIA_MODEL", "")))
             elif provider == "groq":
                 env.set("GROQ_MODEL", ask("Modelo de texto", env.get("GROQ_MODEL", "")))
+            elif provider == "openrouter":
+                env.set("OPENROUTER_MODEL", ask("Modelo de texto", env.get("OPENROUTER_MODEL", "")))
             else:
                 env.set("OPENAI_MODEL", ask("Modelo de texto", env.get("OPENAI_MODEL", "")))
             env.save()
@@ -664,10 +797,16 @@ def change_models() -> None:
             ))
             env.save()
         elif choice == "3":
-            env.set("OPENAI_VISION_MODEL", ask(
-                "Modelo de visão OpenAI (vazio = usar NVIDIA)",
-                env.get("OPENAI_VISION_MODEL", ""),
-            ))
+            if provider == "openrouter":
+                env.set("OPENROUTER_VISION_MODEL", ask(
+                    "Modelo de visão OpenRouter (vazio = usar NVIDIA)",
+                    env.get("OPENROUTER_VISION_MODEL", ""),
+                ))
+            else:
+                env.set("OPENAI_VISION_MODEL", ask(
+                    "Modelo de visão OpenAI/compatível (vazio = usar NVIDIA)",
+                    env.get("OPENAI_VISION_MODEL", ""),
+                ))
             env.save()
         elif choice == "4":
             print(f"{DIM}Opções: tiny, base, small, medium, large-v3{RESET}")
@@ -701,13 +840,21 @@ def change_models() -> None:
             env.set("AUTO_SAVE_STICKERS", "false" if atual else "true")
             env.save()
             ok(f"Auto-save de figurinhas {'desativado' if atual else 'ativado'}.")
+        elif choice == "7":
+            base, key, _ = provider_connection(env, provider)
+            if not key:
+                warn("Nenhuma API key configurada para o provider atual.")
+                pause()
+                continue
+            filt = ask("Filtrar por nome (Enter = mostrar todos)", "")
+            show_llm_models(base, key, filt.strip())
         else:
             fail("Opção inválida.")
             pause()
             continue
 
         env = get_env()
-        if confirm("Reiniciar o bot para aplicar agora?", default=True):
+        if choice != "7" and confirm("Reiniciar o bot para aplicar agora?", default=True):
             restart_bot()
         pause()
 

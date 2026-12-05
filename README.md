@@ -70,7 +70,7 @@ WhatsApp
    ▼
 Evolution API (Docker)  ──webhook──▶  bot.py (Python/aiohttp)
    │                                      │
-   │                                      ├── LLM (NVIDIA, Groq ou OpenAI-compatível)
+   │                                      ├── LLM (NVIDIA, Groq, OpenRouter ou OpenAI-compatível)
    │                                      ├── VLM (visão)
    │                                      └── Whisper local (áudio)
    ▼                                      │
@@ -91,7 +91,7 @@ O bot descobre automaticamente o gateway da rede Docker para registrar o webhook
 - `ffmpeg` / `ffprobe`
 - `pdftotext` (pacote `poppler-utils`)
 - `jq` e `curl`
-- Chave da NVIDIA (ou Groq/OpenAI-compatível, opcional)
+- Chave da NVIDIA (ou Groq/OpenRouter/OpenAI-compatível, opcional)
 - ~2 GB livres em disco (o modelo Whisper `small` é baixado na primeira vez)
 
 Instalação dos utilitários no Ubuntu/Mint:
@@ -148,8 +148,8 @@ Opções principais:
 
 | Opção | O que faz |
 |---|---|
-| **1 · APIs e provedores** | Configura NVIDIA, Groq ou qualquer API compatível com OpenAI (OpenRouter, DeepSeek, Together, Ollama...), testa a conexão e troca a chave/modelo. |
-| **2 · Modelos de IA** | Altera modelo de texto, visão NVIDIA, visão OpenAI e Whisper. |
+| **1 · APIs e provedores** | Configura NVIDIA, Groq, OpenRouter ou qualquer API compatível com OpenAI (DeepSeek, Together, Ollama...), testa a conexão, **lista os modelos disponíveis** e troca a chave/modelo. |
+| **2 · Modelos de IA** | Altera modelo de texto, visão NVIDIA/OpenAI/OpenRouter, Whisper e lista modelos do provider. |
 | **3 · Personalidades** | Ativa a Mila padrão, cria/edita/exclui prompts em `personas/` e reinicia o bot. |
 | **4 · Mídia** | Lista, importa e limpa fotos/vídeos/áudios da pasta `midia/`. |
 | **5 · Status detalhado** | Mostra provider, modelos, persona, memória, mídia e containers. |
@@ -174,7 +174,7 @@ Com `PERSONA_FILE` vazio, a Mila embutida no `bot.py` é usada.
 | `EVOLUTION_API_KEY` | — | Chave de autenticação da Evolution API. Use uma forte. |
 | `EVOLUTION_SERVER_URL` | `http://localhost:8080` | URL local da Evolution API. |
 | `EVOLUTION_INSTANCE_NAME` | `mila` | Nome da instância do WhatsApp. |
-| `LLM_PROVIDER` | `nvidia` | `nvidia`, `groq` ou `openai` (API compatível). |
+| `LLM_PROVIDER` | `nvidia` | `nvidia`, `groq`, `openai` (API compatível) ou `openrouter`. |
 | `NVIDIA_API_KEY` | — | Chave `nvapi-...`. |
 | `NVIDIA_MODEL` | `nvidia/nemotron-3-ultra-550b-a55b` | Modelo de texto/persona. |
 | `NVIDIA_VISION_MODEL` | `nvidia/nemotron-3.5-super-vl-120b-a12b` | Modelo de visão. |
@@ -184,6 +184,10 @@ Com `PERSONA_FILE` vazio, a Mila embutida no `bot.py` é usada.
 | `OPENAI_BASE_URL` | `https://api.openai.com/v1` | URL da API compatível. |
 | `OPENAI_MODEL` | `gpt-4o-mini` | Modelo de texto da API compatível. |
 | `OPENAI_VISION_MODEL` | vazio | Modelo de visão opcional; vazio usa NVIDIA. |
+| `OPENROUTER_API_KEY` | vazio | Chave do OpenRouter (`sk-or-...`). |
+| `OPENROUTER_MODEL` | `nvidia/nemotron-3-ultra-550b-a55b:free` | Modelo de texto (`provedor/modelo`). `:free` = custo 0. |
+| `OPENROUTER_BASE_URL` | `https://openrouter.ai/api/v1` | URL da API do OpenRouter. |
+| `OPENROUTER_VISION_MODEL` | `particle-ai/particle-1:free` | Modelo de visão do OpenRouter. |
 | `BOT_NAME` | `Mila` | Nome usado em menções. |
 | `BOT_TRIGGER` | `!mila` | Gatilho para grupos/comandos. |
 | `BOT_IGNORE_GROUPS` | `true` | Ignora grupos por completo. |
@@ -218,10 +222,37 @@ para `NVIDIA_VISION_MODEL`.
 
 ### APIs compatíveis com OpenAI
 
-Para OpenAI, OpenRouter, DeepSeek, Together, Ollama e similares, escolha
+Para OpenAI, DeepSeek, Together, Ollama e similares, escolha
 `LLM_PROVIDER=openai` e configure `OPENAI_API_KEY`, `OPENAI_BASE_URL` (terminando
 em `/v1`) e `OPENAI_MODEL`. A visão pode continuar na NVIDIA ou usar
 `OPENAI_VISION_MODEL`. O menu faz isso e testa a conexão automaticamente.
+
+### OpenRouter
+
+O OpenRouter reúne vários modelos (OpenAI, Anthropic, Google, Meta…) numa única API
+compatível com OpenAI. Escolha **1 · APIs e provedores → 4 · OpenRouter** no menu,
+cole a chave de https://openrouter.ai/keys e escolha o `OPENROUTER_MODEL` (formato
+`provedor/modelo`, ex.: `openai/gpt-4o-mini`, `anthropic/claude-3.5-sonnet`).
+
+**Listar modelos disponíveis:** ao informar a chave, o menu já oferece listar os
+modelos na hora. Depois, use **1 · APIs e provedores → 6 · Listar modelos** ou
+**2 · Modelos → 7 · Listar modelos** (com filtro por nome). Também dá para listar
+manualmente:
+
+```bash
+curl -s https://openrouter.ai/api/v1/models \
+  -H "Authorization: Bearer $OPENROUTER_API_KEY" | jq -r '.data[].id' | sort
+```
+
+Para visão, defina `OPENROUTER_VISION_MODEL` (ex.: `particle-ai/particle-1:free`). Se ficar
+vazio, o bot usa o modelo de visão da NVIDIA.
+
+> **Modelos `:free` e limites:** modelos com sufixo `:free` custam **0**. Contas com
+> menos de US$ 10 em créditos têm limite de ~50 requisições/dia nos modelos free
+> (20/min). Se precisar de mais, adicione créditos em
+> https://openrouter.ai/settings/credits ou use um modelo pago (ex.: `openai/gpt-4o-mini`)
+> ajustando `OPENROUTER_MODEL`. Modelos "reasoning" podem gastar os tokens em
+> raciocínio; prefira os que respondem direto (como os usados por padrão).
 
 ---
 
@@ -440,8 +471,8 @@ Se o segundo falhar, o problema é rede/firewall, não o bot.
 ## 📌 Status
 
 - Evolution API: `2.3.8`
-- Modelo de texto: configurável no menu (`NVIDIA`, `Groq` ou OpenAI-compatível)
-- Modelo de visão: `nvidia/nemotron-3.5-super-vl-120b-a12b` (ou OpenAI)
+- Modelo de texto: configurável no menu (`NVIDIA`, `Groq`, `OpenRouter` ou OpenAI-compatível)
+- Modelo de visão: `nvidia/nemotron-3.5-super-vl-120b-a12b` (ou OpenAI/OpenRouter)
 - Transcrição: `faster-whisper` (`small`, CPU, int8)
 
 ---
