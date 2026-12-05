@@ -2469,6 +2469,64 @@ Se nada significativo, responda []."""
             return "fotos"
         return None
 
+    @staticmethod
+    def _validate_sticker(path: Path) -> bool:
+        """Valida se o arquivo é um sticker WebP válido para WhatsApp (512x512, <= 100KB)."""
+        try:
+            from PIL import Image
+            with Image.open(path) as img:
+                # Verifica formato
+                if img.format != "WEBP":
+                    return False
+                # Verifica dimensões (WhatsApp exige 512x512)
+                if img.width != 512 or img.height != 512:
+                    return False
+                # Verifica tamanho do arquivo (<= 100KB para estático)
+                if path.stat().st_size > 100 * 1024:
+                    return False
+                return True
+        except Exception:
+            return False
+
+    def _ensure_valid_sticker(self, path: Path) -> Optional[Path]:
+        """Converte a imagem para sticker WebP válido (512x512, <= 100KB). Retorna path do arquivo convertido."""
+        try:
+            from PIL import Image
+            import io
+
+            with Image.open(path) as img:
+                # Converte para RGBA se necessário
+                if img.mode != "RGBA":
+                    img = img.convert("RGBA")
+
+                # Redimensiona para 512x512 mantendo proporção (preenche com transparência)
+                img.thumbnail((512, 512), Image.Resampling.LANCZOS)
+                # Cria canvas 512x512 transparente
+                canvas = Image.new("RGBA", (512, 512), (0, 0, 0, 0))
+                # Centraliza a imagem
+                x = (512 - img.width) // 2
+                y = (512 - img.height) // 2
+                canvas.paste(img, (x, y), img if img.mode == "RGBA" else None)
+
+                # Salva como WebP otimizado
+                output_path = self.media._tmp(".webp")
+                canvas.save(output_path, format="WEBP", quality=80, method=6)
+
+                # Se ainda > 100KB, reduz qualidade progressivamente
+                for quality in [70, 60, 50, 40, 30]:
+                    if Path(output_path).stat().st_size <= 100 * 1024:
+                        break
+                    canvas.save(output_path, format="WEBP", quality=quality, method=6)
+
+                if Path(output_path).stat().st_size <= 100 * 1024:
+                    return Path(output_path)
+                else:
+                    log.warning(f"⚠️ Sticker convertido ainda > 100KB: {output_path}")
+                    return None
+        except Exception as e:
+            log.warning(f"⚠️ Falha ao converter sticker {path}: {e}")
+            return None
+
     def _pick_media(self, kind: str) -> Optional[Path]:
         """Escolhe uma mídia aleatória da pasta, evitando repetir as últimas."""
         folder = self.media_dir / kind
@@ -2768,11 +2826,19 @@ Se nada significativo, responda []."""
 
             elif media_path and media_kind == "stickers":
                 await wait_typing("figurinha")
+                # Valida/converte sticker para formato WhatsApp válido
+                sticker_path = self._ensure_valid_sticker(media_path)
+                if not sticker_path:
+                    log.warning(f"⚠️ Sticker inválido ou falha na conversão: {media_path.name}")
+                    # Tenta enviar o original mesmo assim (Evolution API pode converter)
+                    sticker_path = media_path
                 ok = await self.evolution.send_sticker(
-                    target, str(media_path)
+                    target, str(sticker_path)
                 )
                 if ok:
-                    log.info(f"🎯 Figurinha enviada: {media_path.name}")
+                    log.info(f"🎯 Figurinha enviada: {sticker_path.name}")
+                else:
+                    log.warning(f"⚠️ Falha ao enviar figurinha: {sticker_path.name}")
                 success = success and ok
                 last_sent = time.monotonic()
                 if parts:
