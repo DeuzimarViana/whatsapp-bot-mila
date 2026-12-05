@@ -949,6 +949,160 @@ def create_llm_client(config: Config):
     return FallbackLLMClient(clients)
 
 
+class LinkFetcher:
+    """Baixa e extrai texto de links (usa requests+lxml rápido; Selenium opcional para JS)."""
+
+    URL_RE = re.compile(r"https?://[^\s\"'>)]+", re.IGNORECASE)
+    _driver = None
+    _driver_lock = asyncio.Lock()
+
+    def __init__(self, config: Config):
+        self.config = config
+        self.use_selenium = os.getenv("LINK_FETCHER_SELENIUM", "false").lower() == "true"
+        self.max_chars = int(os.getenv("LINK_FETCHER_MAX_CHARS", "3000"))
+        self.timeout = int(os.getenv("LINK_FETCHER_TIMEOUT", "15"))
+        self._session = None
+
+    async def _get_session(self) -> httpx.AsyncClient:
+        if self._session is None or self._session.is_closed:
+            self._session = httpx.AsyncClient(
+                timeout=httpx.Timeout(self.timeout),
+                headers={"User-Agent": "Mozilla/5.0 (compatible; MilaBot/1.0)"},
+                follow_redirects=True,
+            )
+        return self._session
+
+    def extract_urls(self, text: str) -> list[str]:
+        """Extrai URLs únicas do texto, ignorando mídia do WhatsApp."""
+        if not text:
+            return []
+        urls = self.URL_RE.findall(text)
+        # Filtra: remove URLs de mídia do WhatsApp (geralmente terminam em .jpg/.mp4/etc ou são domínios internos)
+        filtered = []
+        for u in urls:
+            u_lower = u.lower()
+            if any(u_lower.endswith(ext) for ext in (".jpg", ".jpeg", ".png", ".webp", ".gif", ".mp4", ".mov", ".webm", ".ogg", ".opus", ".mp3", ".pdf")):
+                continue
+            # Filtra apenas URLs de mídia/API do WhatsApp, não links para github.com/...whatsapp...
+            if "mmg.whatsapp" in u_lower or "api.whatsapp" in u_lower or u_lower.startswith("https://www.whatsapp.com/"):
+                continue
+            filtered.append(u)
+        # Deduplica preservando ordem
+        seen = set()
+        unique = []
+        for u in filtered:
+            if u not in seen:
+                seen.add(u)
+                unique.append(u)
+        return unique[:5]  # máx 5 links por mensagem
+
+    async def _fetch_static(self, url: str) -> str:
+        """Tenta buscar com httpx + lxml (rápido, sem JS)."""
+        session = await self._get_session()
+        try:
+            resp = await session.get(url)
+            resp.raise_for_status()
+            html = resp.text
+        except Exception as e:
+            log.debug(f"LinkFetcher static falhou ({url}): {e}")
+            return ""
+
+        try:
+            from bs4 import BeautifulSoup
+            soup = BeautifulSoup(html, "lxml")
+            # Remove scripts, styles, nav, footer, header
+            for tag in soup(["script", "style", "nav", "footer", "header", "aside", "noscript"]):
+                tag.decompose()
+            # Tenta pegar conteúdo principal
+            main = soup.find("main") or soup.find("article") or soup.find(role="main") or soup.body
+            text = main.get_text(separator=" ", strip=True) if main else soup.get_text(separator=" ", strip=True)
+            # Limpa espaços extras
+            text = re.sub(r"\s+", " ", text).strip()
+            return text[:self.max_chars]
+        except Exception as e:
+            log.debug(f"LinkFetcher parse falhou ({url}): {e}")
+            return ""
+
+    async def _get_selenium_driver(self):
+        """Lazy init do Selenium driver (headless Chrome)."""
+        async with self._driver_lock:
+            if self._driver is not None:
+                return self._driver
+            try:
+                from selenium import webdriver
+                from selenium.webdriver.chrome.options import Options
+                from selenium.webdriver.chrome.service import Service
+                from webdriver_manager.chrome import ChromeDriverManager
+
+                options = Options()
+                options.add_argument("--headless=new")
+                options.add_argument("--no-sandbox")
+                options.add_argument("--disable-dev-shm-usage")
+                options.add_argument("--disable-gpu")
+                options.add_argument("--window-size=1280,720")
+                options.add_argument("--user-agent=Mozilla/5.0 (compatible; MilaBot/1.0)")
+                options.add_argument("--disable-blink-features=AutomationControlled")
+                options.add_experimental_option("excludeSwitches", ["enable-automation"])
+                options.add_experimental_option("useAutomationExtension", False)
+
+                service = Service(ChromeDriverManager().install())
+                driver = webdriver.Chrome(service=service, options=options)
+                driver.set_page_load_timeout(self.timeout)
+                self._driver = driver
+                log.info("🌐 Selenium driver iniciado")
+                return driver
+            except Exception as e:
+                log.warning(f"⚠️ Falha ao iniciar Selenium: {e}")
+                self.use_selenium = False
+                return None
+
+    async def _fetch_selenium(self, url: str) -> str:
+        """Busca com Selenium (renderiza JS)."""
+        driver = await self._get_selenium_driver()
+        if not driver:
+            return ""
+        try:
+            loop = asyncio.get_event_loop()
+            def _load():
+                driver.get(url)
+                # Espera um pouco pro JS carregar
+                import time as _time
+                _time.sleep(2)
+                return driver.page_source
+            html = await loop.run_in_executor(None, _load)
+            from bs4 import BeautifulSoup
+            soup = BeautifulSoup(html, "lxml")
+            for tag in soup(["script", "style", "nav", "footer", "header", "aside", "noscript"]):
+                tag.decompose()
+            main = soup.find("main") or soup.find("article") or soup.find(role="main") or soup.body
+            text = main.get_text(separator=" ", strip=True) if main else soup.get_text(separator=" ", strip=True)
+            return re.sub(r"\s+", " ", text).strip()[:self.max_chars]
+        except Exception as e:
+            log.debug(f"LinkFetcher selenium falhou ({url}): {e}")
+            return ""
+
+    async def fetch(self, url: str) -> str:
+        """Tenta static primeiro; se falhar e Selenium ligado, tenta Selenium."""
+        text = await self._fetch_static(url)
+        if text and len(text) > 200:
+            return text
+        if self.use_selenium:
+            text = await self._fetch_selenium(url)
+            if text and len(text) > 200:
+                return text
+        return text
+
+    async def close(self):
+        if self._session and not self._session.is_closed:
+            await self._session.aclose()
+        if self._driver:
+            try:
+                self._driver.quit()
+            except Exception:
+                pass
+            self._driver = None
+
+
 class WhatsAppBot:
     """Bot principal."""
 
@@ -957,6 +1111,7 @@ class WhatsAppBot:
         self.evolution = EvolutionClient(config)
         self.llm = create_llm_client(config)
         self.media = MediaProcessor(config)
+        self.link_fetcher = LinkFetcher(config)
         self.running = False
         # Memória avançada: perfil + resumo + histórico recente (persistente)
         self.memory_file = os.getenv("MEMORY_FILE", "memory.json")
@@ -2442,6 +2597,28 @@ Se nada significativo, responda []."""
             )
             system_prompt += group_context
 
+        # Busca e anexa conteúdo de links (só em grupo, pra não atrapalhar privado)
+        link_context = ""
+        if info.get("is_group") and info.get("content"):
+            urls = self.link_fetcher.extract_urls(info["content"])
+            if urls:
+                log.info(f"🔗 Links detectados no grupo: {urls}")
+                fetched = []
+                for url in urls[:3]:  # máx 3 links por mensagem
+                    try:
+                        text = await self.link_fetcher.fetch(url)
+                        if text and len(text) > 100:
+                            fetched.append(f"{url} → {text[:500]}")
+                    except Exception as e:
+                        log.debug(f"LinkFetcher erro ({url}): {e}")
+                if fetched:
+                    link_context = (
+                        "\n\n[CONTEÚDO DE LINKS COMPARTILHADOS NO GRUPO:\n"
+                        + "\n".join(fetched)
+                        + "\nUse isso como contexto se for relevante pra conversa.]"
+                    )
+                    system_prompt += link_context
+
         # Usa @menção só se tiver muita gente falando no grupo
         use_mention = info["is_group"] and self._should_use_mention(info["remote_jid"])
         prefix = f"@{info['sender']} " if use_mention else ""
@@ -2725,6 +2902,7 @@ Se nada significativo, responda []."""
             await self.evolution.close()
             await self.llm.close()
             await self.media.close()
+            await self.link_fetcher.close()
 
 
 async def main():
