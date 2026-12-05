@@ -42,6 +42,8 @@ log = logging.getLogger("whatsapp-bot")
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
 
+import hashlib
+
 class LLMError(Exception):
     """Falha ao obter resposta do provedor de LLM (após retries)."""
 
@@ -133,6 +135,339 @@ class Config:
     evolution_network: str = os.getenv(
         "EVOLUTION_NETWORK", "whatsapp-bot_evolution-network"
     )
+
+
+# ============================================================
+# Media Analyzer — processa, analisa e indexa mídias recebidas
+# ============================================================
+
+class MediaAnalyzer:
+    """Processa mídias recebidas: salva, analisa, extrai metadados e indexa."""
+
+    def __init__(self, config: Config, media_dir: Path, bot_instance=None):
+        self.config = config
+        self.media_dir = media_dir
+        self.bot = bot_instance  # referência ao bot para usar LLM/visão
+        self.received_dir = media_dir / "received"
+        self.index_file = self.received_dir / "index.json"
+        self._ensure_dirs()
+        self._load_index()
+
+    def _ensure_dirs(self):
+        """Cria estrutura de pastas para mídias recebidas."""
+        for sub in ("fotos", "videos", "audios", "stickers", "documentos", "enquetes"):
+            (self.received_dir / sub).mkdir(parents=True, exist_ok=True)
+
+    def _load_index(self):
+        """Carrega índice de mídias recebidas."""
+        self.index = {"version": 2, "items": []}
+        if self.index_file.exists():
+            try:
+                with open(self.index_file, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict) and "items" in data:
+                    self.index = data
+            except Exception as e:
+                log.warning(f"⚠️ Falha ao carregar índice de mídias recebidas: {e}")
+
+    def _save_index(self):
+        """Salva índice atomicamente."""
+        try:
+            tmp = self.index_file.with_suffix(".tmp")
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self.index, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, self.index_file)
+        except Exception as e:
+            log.warning(f"⚠️ Falha ao salvar índice de mídias recebidas: {e}")
+
+    def _generate_id(self, raw: bytes) -> str:
+        """Gera ID único baseado no hash do conteúdo."""
+        return hashlib.md5(raw).hexdigest()[:12]
+
+    def _get_subfolder(self, media_type: str) -> Path:
+        """Mapeia tipo de mídia para subpasta."""
+        mapping = {
+            "image": "fotos", "sticker": "stickers", "video": "videos",
+            "audio": "audios", "document": "documentos",
+            "poll": "enquetes", "poll_vote": "enquetes",
+        }
+        return self.received_dir / mapping.get(media_type, "documentos")
+
+    def _get_extension(self, media_type: str, mimetype: str = "", file_name: str = "") -> str:
+        """Determina extensão baseada no tipo e mimetype."""
+        if media_type == "sticker":
+            return ".webp"
+        if media_type == "image":
+            return mimetype.split("/")[-1] if "/" in mimetype else ".jpg"
+        if media_type == "video":
+            return mimetype.split("/")[-1] if "/" in mimetype else ".mp4"
+        if media_type == "audio":
+            return mimetype.split("/")[-1] if "/" in mimetype else ".ogg"
+        if media_type == "document":
+            return Path(file_name).suffix or ".bin"
+        return ".bin"
+
+    async def process_received_media(self, info: dict, raw: bytes, mimetype: str = "", file_name: str = "") -> dict:
+        """Pipeline completo: salva arquivo, analisa, extrai metadados, indexa."""
+        media_type = info.get("media_type", "document")
+        sender = info.get("sender", "desconhecido")
+        sender_id = info.get("number", "")
+        is_group = info.get("is_group", False)
+        message_id = info.get("message_id", "")
+        caption = info.get("content", "") or ""
+
+        # 1. Gera ID e caminho
+        content_hash = self._generate_id(raw)
+        subfolder = self._get_subfolder(media_type)
+        ext = self._get_extension(media_type, mimetype, file_name)
+        filename = f"{content_hash}_{sender_id[:8]}_{int(time.time())}{ext}"
+        filepath = subfolder / filename
+
+        # 2. Salva arquivo (evita duplicatas por hash)
+        if not filepath.exists():
+            try:
+                filepath.write_bytes(raw)
+                log.info(f"💾 Mídia salva: {filepath.relative_to(self.media_dir)} ({len(raw)} bytes)")
+            except Exception as e:
+                log.error(f"❌ Falha ao salvar mídia: {e}")
+        else:
+            log.debug(f"♻️ Mídia já existe (hash {content_hash}), pulando salvamento")
+
+        # 3. Análise básica
+        analysis = {
+            "id": content_hash,
+            "filename": filename,
+            "path": str(filepath.relative_to(self.media_dir)),
+            "media_type": media_type,
+            "mimetype": mimetype,
+            "original_filename": file_name,
+            "size_bytes": len(raw),
+            "sender": info.get("sender", "desconhecido"),
+            "sender_id": info.get("number", ""),
+            "is_group": info.get("is_group", False),
+            "message_id": info.get("message_id", ""),
+            "caption": caption[:500] if caption else "",
+            "received_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        }
+
+        # 4. Análise específica por tipo (usa visão/transcrição se disponível)
+        try:
+            if media_type in ("image", "sticker"):
+                analysis.update(await self._analyze_image(raw, filepath))
+            elif media_type == "video":
+                analysis.update(await self._analyze_video(raw))
+            elif media_type == "audio":
+                analysis.update(await self._analyze_audio(raw))
+            elif media_type == "document":
+                analysis.update(await self._analyze_document(raw, filepath, mimetype))
+            elif media_type in ("poll", "poll_vote"):
+                analysis.update(await self._analyze_poll(info))
+        except Exception as e:
+            log.warning(f"⚠️ Falha na análise de {media_type}: {e}")
+            analysis["analysis_error"] = str(e)
+
+        # 5. Reconhecimento reverso (imagem já conhecida na base enviável)
+        if media_type in ("image", "sticker"):
+            try:
+                rec = recognize_image(filepath)
+                if rec:
+                    analysis["recognized_in_sendable"] = {
+                        "kind": rec["kind"], "filename": rec["filename"]
+                    }
+            except Exception:
+                pass
+
+        # 6. Adiciona ao índice e salva
+        self.index["items"].insert(0, analysis)  # mais recente primeiro
+        # Mantém só os últimos 5000 itens
+        self.index["items"] = self.index["items"][:5000]
+        self._save_index()
+
+        # 7. Atualiza índice perceptual (para reconhecimento visual)
+        try:
+            scan_media_index(force=False)
+        except Exception:
+            pass
+
+        log.info(f"📊 Mídia indexada: {media_type} de {info.get('sender', 'desconhecido')} ({len(raw)} bytes)")
+        return analysis
+
+    async def _analyze_image(self, raw: bytes, filepath: Path) -> dict:
+        """Analisa imagem com visão computacional."""
+        result = {"width": 0, "height": 0, "format": "", "description": "", "tags": []}
+        try:
+            from PIL import Image
+            with Image.open(filepath) as img:
+                result["width"] = img.width
+                result["height"] = img.height
+                result["format"] = img.format or ""
+        except Exception:
+            pass
+
+        # Descrição via visão (se bot disponível)
+        if self.bot and self.bot.media:
+            try:
+                desc = await self.bot.media.describe_images([raw], (
+                    "Descreva esta imagem em português: o que aparece, pessoas (sem identificar), "
+                    "objetos, ambiente, cores, texto visível (transcreva), o que está acontecendo. "
+                    "Se for meme/print/conversa, transcreva o texto. Seja objetivo, não invente."
+                ))
+                if desc:
+                    result["description"] = desc[:1000]
+                    # Extrai tags simples da descrição
+                    result["tags"] = self._extract_tags(desc)
+            except Exception as e:
+                log.debug(f"Visão falhou: {e}")
+        return result
+
+    async def _analyze_video(self, raw: bytes) -> dict:
+        """Analisa vídeo: extrai frames e áudio."""
+        result = {"duration": 0, "frames": 0, "description": "", "audio_transcript": ""}
+        if not self.bot or not self.bot.media:
+            return result
+        try:
+            frames, audio = await self.bot.media.extract_video(raw)
+            result["frames"] = len(frames)
+            if frames:
+                desc = await self.bot.media.describe_images(frames[:3], (
+                    "Estes são quadros de um vídeo. Descreva o que acontece, cenário, pessoas, "
+                    "objetos, transcreva textos visíveis. Não invente."
+                ))
+                if desc:
+                    result["description"] = desc[:1000]
+            if audio:
+                transcript, voice = await self.bot.media.process_audio(audio, ".mp3")
+                if transcript:
+                    result["audio_transcript"] = transcript[:2000]
+                if voice and voice.categoria != "indefinida":
+                    result["voice_profile"] = voice.para_prompt()
+        except Exception as e:
+            log.debug(f"Análise de vídeo falhou: {e}")
+        return result
+
+    async def _analyze_audio(self, raw: bytes) -> dict:
+        """Analisa áudio: transcrição + perfil de voz."""
+        result = {"transcript": "", "voice_profile": "", "duration_estimate": 0}
+        if not self.bot or not self.bot.media:
+            return result
+        try:
+            transcript, voice = await self.bot.media.process_audio(raw, ".ogg")
+            if transcript:
+                result["transcript"] = transcript[:3000]
+            if voice and voice.categoria != "indefinida":
+                result["voice_profile"] = voice.para_prompt()
+        except Exception as e:
+            log.debug(f"Análise de áudio falhou: {e}")
+        return result
+
+    async def _analyze_document(self, raw: bytes, filepath: Path, mimetype: str) -> dict:
+        """Analisa documento: extrai texto se possível."""
+        result = {"text_content": "", "pages": 0}
+        try:
+            text = ""
+            if mimetype == "application/pdf" or filepath.suffix.lower() == ".pdf":
+                text = self._extract_pdf_text(raw)
+            elif mimetype.startswith("text/") or filepath.suffix.lower() in (".txt", ".md", ".csv", ".json", ".log"):
+                text = raw.decode("utf-8", errors="replace")[:10000]
+            elif mimetype.startswith("image/") or filepath.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp"):
+                # Imagem enviada como documento
+                from PIL import Image
+                with Image.open(filepath) as img:
+                    result["width"] = img.width
+                    result["height"] = img.height
+                # Tenta visão
+                if self.bot and self.bot.media:
+                    desc = await self.bot.media.describe_images([raw], "Descreva esta imagem.")
+                    if desc:
+                        result["description"] = desc[:1000]
+            if text:
+                result["text_content"] = text[:5000]
+        except Exception as e:
+            log.debug(f"Análise de documento falhou: {e}")
+        return result
+
+    async def _analyze_poll(self, info: dict) -> dict:
+        """Extrai dados da enquete."""
+        content = info.get("content", "")
+        return {"poll_text": content[:2000]}
+
+    def _extract_pdf_text(self, raw: bytes) -> str:
+        """Extrai texto de PDF."""
+        path = Path(self.config.media_dir) / "tmp_analysis.pdf"
+        try:
+            path.write_bytes(raw)
+            result = subprocess.run(
+                ["pdftotext", "-l", "10", "-layout", str(path), "-"],
+                capture_output=True, text=True, timeout=30
+            )
+            return result.stdout[:10000] if result.returncode == 0 else ""
+        except Exception:
+            return ""
+        finally:
+            try:
+                path.unlink()
+            except Exception:
+                pass
+
+    def _extract_tags(self, text: str) -> list[str]:
+        """Extrai tags simples de uma descrição."""
+        # Palavras-chave relevantes
+        keywords = [
+            "meme", "print", "captura", "tela", "conversa", "chat", "whatsapp",
+            "foto", "selfie", "paisagem", "comida", "animal", "gato", "cachorro",
+            "carro", "moto", "casa", "praia", "sol", "noite", "dia",
+            "texto", "legenda", "titulo", "titulo", "noticia", "notícia",
+            "grafico", "gráfico", "tabela", "planilha", "documento",
+        ]
+        text_lower = text.lower()
+        return [k for k in keywords if k in text_lower][:10]
+
+    # --- Consultas para a IA ---
+
+    def get_recent_media(self, limit: int = 10, media_type: str = None, sender_id: str = None) -> list[dict]:
+        """Retorna mídias recentes, opcionalmente filtradas."""
+        items = self.index.get("items", [])
+        if media_type:
+            items = [i for i in items if i.get("media_type") == media_type]
+        if sender_id:
+            items = [i for i in items if i.get("sender_id") == sender_id]
+        return items[:limit]
+
+    def search_media(self, query: str, limit: int = 10) -> list[dict]:
+        """Busca por texto na descrição, tags, legenda."""
+        query_lower = query.lower()
+        items = self.index.get("items", [])
+        results = []
+        for item in items:
+            searchable = " ".join(filter(None, [
+                item.get("description", ""),
+                " ".join(item.get("tags", [])),
+                item.get("caption", ""),
+                item.get("transcript", ""),
+                item.get("text_content", ""),
+            ])).lower()
+            if query_lower in searchable:
+                results.append(item)
+                if len(results) >= limit:
+                    break
+        return results
+
+    def get_stats(self) -> dict:
+        """Estatísticas do acervo recebido."""
+        items = self.index.get("items", [])
+        by_type = {}
+        total_size = 0
+        for item in items:
+            mt = item.get("media_type", "?")
+            by_type[mt] = by_type.get(mt, 0) + 1
+            total_size += item.get("size_bytes", 0)
+        return {
+            "total_items": len(items),
+            "by_type": by_type,
+            "total_size_mb": round(total_size / 1024 / 1024, 2),
+            "oldest": items[-1].get("received_at") if items else None,
+            "newest": items[0].get("received_at") if items else None,
+        }
 
 
 class EvolutionClient:
@@ -1133,6 +1468,9 @@ class WhatsAppBot:
         for kind in ("fotos", "videos", "audios"):
             (self.media_dir / kind).mkdir(parents=True, exist_ok=True)
 
+        # Analyzer de mídias recebidas
+        self.media_analyzer = MediaAnalyzer(config, self.media_dir, self)
+
         # Rastreia falantes recentes por grupo (para decidir se usa @)
         self._group_speakers: dict[str, dict[str, float]] = {}
         self._group_speaker_threshold = 3  # quantas pessoas diferentes falando pra usar @
@@ -1836,6 +2174,24 @@ Se nada significativo, responda []."""
             await self._send_contacts_list(owner)
             return True
         
+        # Comandos de mídia recebida
+        if content in ("!midias", "!mídias", "!media", "!medias", "!arquivos"):
+            await self._send_media_stats(owner)
+            return True
+        
+        if content.startswith("!busca ") or content.startswith("!search "):
+            query = content.split(" ", 1)[1].strip()
+            await self._send_media_search(owner, query)
+            return True
+        
+        if content.startswith("!ultimas ") or content.startswith("!recentes "):
+            # !ultimas 10, !ultimas fotos 5, etc.
+            parts = content.split(" ", 2)
+            kind = parts[1] if len(parts) > 1 else None
+            limit = int(parts[2]) if len(parts) > 2 else 10
+            await self._send_recent_media(owner, kind, limit)
+            return True
+        
         return False
 
     async def _send_full_report(self, owner: str):
@@ -1925,6 +2281,60 @@ Se nada significativo, responda []."""
             text = str(m.get("content", ""))[:200]
             lines.append(f"{role} {text}")
         
+        await self.evolution.send_text(owner, "\n".join(lines))
+
+    async def _send_media_stats(self, owner: str):
+        """Envia estatísticas do acervo de mídias recebidas."""
+        if not hasattr(self, "media_analyzer") or not self.media_analyzer:
+            await self.evolution.send_text(owner, "❌ MediaAnalyzer não disponível.")
+            return
+        stats = self.media_analyzer.get_stats()
+        lines = [
+            "📊 *ACERVO DE MÍDIAS RECEBIDAS*",
+            f"📦 Total: {stats['total_items']} itens ({stats['total_size_mb']} MB)",
+            f"📅 Mais antiga: {stats['oldest'] or '—'}",
+            f"📅 Mais nova: {stats['newest'] or '—'}",
+            "",
+            "📂 *Por tipo:*",
+        ]
+        for mt, count in sorted(stats["by_type"].items()):
+            lines.append(f"  • {mt}: {count}")
+        await self.evolution.send_text(owner, "\n".join(lines))
+
+    async def _send_media_search(self, owner: str, query: str):
+        """Busca mídias por termo."""
+        if not hasattr(self, "media_analyzer") or not self.media_analyzer:
+            await self.evolution.send_text(owner, "❌ MediaAnalyzer não disponível.")
+            return
+        results = self.media_analyzer.search_media(query, limit=10)
+        if not results:
+            await self.evolution.send_text(owner, f"🔍 Nenhum resultado para '{query}'.")
+            return
+        lines = [f"🔍 *Resultados para '{query}'* ({len(results)}):"]
+        for i, item in enumerate(results, 1):
+            lines.append(
+                f"{i}. [{item['media_type']}] {item['sender']} — "
+                f"{item.get('description', '')[:100]}..."
+            )
+        await self.evolution.send_text(owner, "\n".join(lines))
+
+    async def _send_recent_media(self, owner: str, kind: str = None, limit: int = 10):
+        """Envia mídias mais recentes, opcionalmente filtradas por tipo."""
+        if not hasattr(self, "media_analyzer") or not self.media_analyzer:
+            await self.evolution.send_text(owner, "❌ MediaAnalyzer não disponível.")
+            return
+        media_type = kind if kind in ("image", "sticker", "video", "audio", "document", "poll", "poll_vote") else None
+        items = self.media_analyzer.get_recent_media(limit=limit, media_type=media_type)
+        if not items:
+            await self.evolution.send_text(owner, "📭 Nenhuma mídia encontrada.")
+            return
+        label = f" ({kind})" if kind else ""
+        lines = [f"📥 *Últimas {len(items)} mídias{label}:*"]
+        for i, item in enumerate(items, 1):
+            desc = item.get("description") or item.get("transcript") or item.get("text_content") or item.get("caption") or "—"
+            lines.append(
+                f"{i}. [{item['media_type']}] {item['sender']} — {item['received_at'][:19]} — {desc[:120]}"
+            )
         await self.evolution.send_text(owner, "\n".join(lines))
 
     @staticmethod
@@ -2596,6 +3006,25 @@ Se nada significativo, responda []."""
                 return
             prompt = media_prompt
             should_respond = True  # Mídia sempre gera resposta
+
+            # Baixa a mídia bruta para o analyzer (se ainda não baixou)
+            if hasattr(self, "media_analyzer") and self.media_analyzer:
+                try:
+                    media = await self.evolution.get_media(info["message_id"], info["remote_jid"])
+                    if media:
+                        b64 = media.get("base64") or media.get("media") or ""
+                        if isinstance(b64, str) and b64.startswith("data:"):
+                            b64 = b64.split(",", 1)[-1]
+                        if isinstance(b64, str) and b64:
+                            raw = base64.b64decode(b64)
+                            mimetype = str(media.get("mimetype") or media.get("mimeType") or "")
+                            file_name = info.get("file_name") or ""
+                            # Processa em background para não travar a resposta
+                            asyncio.create_task(
+                                self.media_analyzer.process_received_media(info, raw, mimetype, file_name)
+                            )
+                except Exception as e:
+                    log.debug(f"MediaAnalyzer background falhou: {e}")
         else:
             # Verifica trigger apenas para mensagens de texto
             should_respond, prompt = self._should_respond(info["content"], info)
