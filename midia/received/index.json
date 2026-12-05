@@ -1,0 +1,25 @@
+{
+  "version": 2,
+  "items": [
+    {
+      "id": "9a65c3b4b621",
+      "filename": "9a65c3b4b621_12036341_1796510392.webp",
+      "path": "received/stickers/9a65c3b4b621_12036341_1796510392.webp",
+      "media_type": "sticker",
+      "mimetype": "image/webp",
+      "original_filename": "",
+      "size_bytes": 922830,
+      "sender": "5583921500057",
+      "sender_id": "120363411824621818",
+      "is_group": true,
+      "message_id": "3A36D44610D1D9776E28",
+      "caption": "",
+      "received_at": "2026-12-05T19:39:52-03:00",
+      "width": 512,
+      "height": 512,
+      "format": "WEBP",
+      "description": "",
+      "tags": []
+    }
+  ]
+}

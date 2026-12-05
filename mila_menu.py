@@ -489,6 +489,7 @@ def show_status() -> None:
     print(f"  Limpeza de áudio.: {env.get('WHISPER_PREPROCESS', 'true')}")
     print(f"  Análise de voz...: {env.get('VOICE_ANALYSIS', 'true')}")
     print(f"  Auto-save fig....: {env.get('AUTO_SAVE_STICKERS', 'true')}")
+    print(f"  Censura NSFW.....: {env.get('CENSOR_NSFW', 'false')}")
     print(f"  Persona..........: {active_persona_name(env)}")
     print(f"  Trigger..........: {env.get('BOT_TRIGGER', '!mila')}")
     print(f"  Digitando........: {env.get('BOT_TYPING', 'true')}")
@@ -773,7 +774,9 @@ def change_models() -> None:
               f"{'ativada' if env.get('VOICE_ANALYSIS', 'true').lower() == 'true' else 'desativada'}")
         print(f"  {CYAN}6{RESET} · Auto-save de figurinhas recebidas: "
               f"{'ativado' if env.get('AUTO_SAVE_STICKERS', 'true').lower() == 'true' else 'desativado'}")
-        print(f"  {CYAN}7{RESET} · Listar modelos disponíveis do provider atual")
+        print(f"  {CYAN}7{RESET} · Censura NSFW (filtra pornografia em mídias enviadas): "
+              f"{'ativada' if env.get('CENSOR_NSFW', 'false').lower() == 'true' else 'desativada'}")
+        print(f"  {CYAN}8{RESET} · Listar modelos disponíveis do provider atual")
         print(f"  {CYAN}0{RESET} · Voltar")
         choice = ask("Escolha")
 
@@ -841,6 +844,11 @@ def change_models() -> None:
             env.save()
             ok(f"Auto-save de figurinhas {'desativado' if atual else 'ativado'}.")
         elif choice == "7":
+            atual = env.get("CENSOR_NSFW", "false").lower() == "true"
+            env.set("CENSOR_NSFW", "false" if atual else "true")
+            env.save()
+            ok(f"Censura NSFW {'desativada' if atual else 'ativada'}.")
+        elif choice == "8":
             base, key, _ = provider_connection(env, provider)
             if not key:
                 warn("Nenhuma API key configurada para o provider atual.")
@@ -854,7 +862,7 @@ def change_models() -> None:
             continue
 
         env = get_env()
-        if choice != "7" and confirm("Reiniciar o bot para aplicar agora?", default=True):
+        if choice != "8" and confirm("Reiniciar o bot para aplicar agora?", default=True):
             restart_bot()
         pause()
 

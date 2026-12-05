@@ -111,6 +111,8 @@ class Config:
     )
     voice_analysis: bool = os.getenv("VOICE_ANALYSIS", "true").lower() == "true"
     auto_save_stickers: bool = os.getenv("AUTO_SAVE_STICKERS", "true").lower() == "true"
+    # Censura de conteúdo adulto (NSFW) em mídias enviadas
+    censor_nsfw: bool = os.getenv("CENSOR_NSFW", "false").lower() == "true"
 
     # Bot
     bot_name: str = os.getenv("BOT_NAME", "Assistente IA")
@@ -294,7 +296,7 @@ class MediaAnalyzer:
 
     async def _analyze_image(self, raw: bytes, filepath: Path) -> dict:
         """Analisa imagem com visão computacional."""
-        result = {"width": 0, "height": 0, "format": "", "description": "", "tags": []}
+        result = {"width": 0, "height": 0, "format": "", "description": "", "tags": [], "nsfw": False}
         try:
             from PIL import Image
             with Image.open(filepath) as img:
@@ -318,6 +320,21 @@ class MediaAnalyzer:
                     result["tags"] = self._extract_tags(desc)
             except Exception as e:
                 log.debug(f"Visão falhou: {e}")
+
+        # Detecção NSFW (se bot disponível)
+        if self.bot and self.bot.media and self.bot.config.censor_nsfw:
+            try:
+                nsfw_check = await self.bot.media.describe_images([raw], (
+                    "Esta imagem contém conteúdo sexual explícito, nudez frontal, genitais expostos, "
+                    "atos sexuais, ou pornografia? Responda APENAS: 'NSFW' se sim, 'SAFE' se não. "
+                    "Não descreva a imagem, apenas classifique."
+                ))
+                if nsfw_check and "NSFW" in nsfw_check.upper():
+                    result["nsfw"] = True
+                    log.warning(f"🔞 NSFW detectado em imagem: {filepath.name}")
+            except Exception as e:
+                log.debug(f"Verificação NSFW falhou: {e}")
+
         return result
 
     async def _analyze_video(self, raw: bytes) -> dict:
@@ -2955,6 +2972,23 @@ Se nada significativo, responda []."""
             return None
         if not files:
             return None
+
+        # Filtra NSFW se censura ativa
+        if self.config.censor_nsfw and hasattr(self, "media_analyzer") and self.media_analyzer:
+            safe_files = []
+            for f in files:
+                # Procura no índice do analyzer se o arquivo foi marcado como NSFW
+                nsfw = False
+                for item in self.media_analyzer.index.get("items", []):
+                    if item.get("filename") == f.name and item.get("nsfw"):
+                        nsfw = True
+                        break
+                if not nsfw:
+                    safe_files.append(f)
+            files = safe_files
+            if not files:
+                log.warning(f"⚠️ Todas as mídias em {kind} foram filtradas por NSFW")
+                return None
 
         history = self._media_history.setdefault(kind, [])
         recent = history[-max(1, len(files) // 2):]
