@@ -1979,6 +1979,8 @@ Se nada significativo, responda []."""
             "viewOnceMessageV2",
             "viewOnceMessageV2Extension",
             "documentWithCaptionMessage",
+            "pollCreationMessage",
+            "pollUpdateMessage",
         )
         is_view_once = False
         for _ in range(3):
@@ -2049,19 +2051,30 @@ Se nada significativo, responda []."""
             elif "pollCreationMessage" in message:
                 # Enquete criada no grupo
                 poll = message.get("pollCreationMessage") or {}
-                question = poll.get("name", "")
-                options = [opt.get("optionName", "") for opt in poll.get("options", [])]
+                log.debug(f"🗳️ pollCreationMessage keys: {list(poll.keys())}")
+                question = poll.get("name", "") or poll.get("question", "") or poll.get("title", "")
+                options = []
+                for opt in poll.get("options", []):
+                    opt_name = opt.get("optionName", "") or opt.get("name", "") or opt.get("text", "")
+                    if opt_name:
+                        options.append(opt_name)
                 content = f"[ENQUETE CRIADA] Pergunta: {question}\nOpções: {', '.join(options)}"
                 media_type = "poll"
-                log.info(f"🗳️ Enquete detectada: {question[:50]}...")
+                log.info(f"🗳️ Enquete detectada: {question[:50]}... | Opções: {options}")
             elif "pollUpdateMessage" in message:
                 # Alguém votou na enquete
                 poll = message.get("pollUpdateMessage") or {}
-                question = poll.get("name", "")
-                selected = [opt.get("optionName", "") for opt in poll.get("options", []) if opt.get("selected")]
+                log.debug(f"🗳️ pollUpdateMessage keys: {list(poll.keys())}")
+                question = poll.get("name", "") or poll.get("question", "") or poll.get("title", "")
+                selected = []
+                for opt in poll.get("options", []):
+                    opt_name = opt.get("optionName", "") or opt.get("name", "") or opt.get("text", "")
+                    is_selected = opt.get("selected", False) or opt.get("selectedCount", 0) > 0
+                    if is_selected and opt_name:
+                        selected.append(opt_name)
                 content = f"[VOTO EM ENQUETE] Enquete: {question}\nOpção escolhida: {', '.join(selected)}"
                 media_type = "poll_vote"
-                log.info(f"🗳️ Voto em enquete detectado: {', '.join(selected)}")
+                log.info(f"🗳️ Voto em enquete detectado: {', '.join(selected)} | Enquete: {question[:50]}...")
             else:
                 log.warning(f"❓ Tipo de mensagem não reconhecido: chaves={list(message.keys())}")
                 return None  # Ignora outros tipos
@@ -2518,28 +2531,33 @@ Se nada significativo, responda []."""
         if await self._handle_owner_command(info):
             return
 
-        # Verifica trigger
-        should_respond, prompt = self._should_respond(info["content"], info)
+        # Mídia: processa SEMPRE (grupo ou privado), independente de trigger
+        if info.get("media_type"):
+            media_prompt = await self._media_to_prompt(info, caption=info.get("content", ""))
+            if not media_prompt:
+                return
+            prompt = media_prompt
+            should_respond = True  # Mídia sempre gera resposta
+        else:
+            # Verifica trigger apenas para mensagens de texto
+            should_respond, prompt = self._should_respond(info["content"], info)
 
-        # Debug
-        if info["is_group"]:
-            log.info(f"🔍 Grupo decision: should_respond={should_respond}, group_mode={self.config.group_mode}, trigger='{self.config.trigger}', content='{info['content'][:50]}'")
+            # Debug
+            if info["is_group"]:
+                log.info(f"🔍 Grupo decision: should_respond={should_respond}, group_mode={self.config.group_mode}, trigger='{self.config.trigger}', content='{info['content'][:50]}'")
 
-        # No privado, responde qualquer mensagem (sem precisar do gatilho)
-        if not should_respond and not info["is_group"]:
-            should_respond, prompt = True, info["content"].strip()
+            # No privado, responde qualquer mensagem (sem precisar do gatilho)
+            if not should_respond and not info["is_group"]:
+                should_respond, prompt = True, info["content"].strip()
 
-        # Em grupos: modo "all" responde tudo como no privado
-        if not should_respond and info["is_group"] and self.config.group_mode == "all":
-            should_respond, prompt = True, info["content"].strip()
+            # Em grupos: modo "all" responde tudo como no privado
+            if not should_respond and info["is_group"] and self.config.group_mode == "all":
+                should_respond, prompt = True, info["content"].strip()
 
         if not should_respond:
             if info["is_group"]:
                 log.info(f"⏭️ Grupo: ignorando mensagem de {info['sender']}")
             return
-
-        # Mídia: baixa, descreve/transcreve e transforma em texto para a IA
-        if info.get("media_type"):
             media_prompt = await self._media_to_prompt(info, caption=prompt)
             if not media_prompt:
                 return
