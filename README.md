@@ -273,7 +273,10 @@ LLM_FALLBACK_PROVIDERS=nvidia
 ```
 
 Se tudo falhar, a Mila não manda erro técnico: no privado responde com uma frase natural
-("deu um branco aqui kkkk me manda de novo?") e, em grupo, fica em silêncio.
+("deu um branco aqui kkkk me manda de novo?") e, em grupo, fica em silêncio. Erros como
+`402`/`429` **nunca aparecem no chat** (privado ou grupo) — ficam só no log do bot. A frase
+do privado é configurável em `LLM_ERROR_REPLY` (deixe vazio para silêncio total), e qualquer
+trecho de resposta com aparência de erro técnico é descartado antes do envio.
 
 > Os modelos de fallback são específicos de cada provider — IDs do OpenRouter não
 > funcionam na NVIDIA. Por isso `LLM_FALLBACK_MODELS` vale só para o provider principal.

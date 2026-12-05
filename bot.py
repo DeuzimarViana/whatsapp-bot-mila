@@ -66,6 +66,10 @@ class Config:
     llm_max_tokens: int = int(os.getenv("LLM_MAX_TOKENS", "2048"))
     # Providers extras para tentar se o principal falhar (ex.: "nvidia,groq")
     llm_fallback_providers: str = os.getenv("LLM_FALLBACK_PROVIDERS", "")
+    # Mensagem no privado quando o LLM falha de vez (vazio = silêncio; grupos sempre silenciosos)
+    llm_error_reply: str = os.getenv(
+        "LLM_ERROR_REPLY", "ai, deu um branco aqui kkkk me manda de novo?"
+    )
 
     # Groq
     groq_api_key: str = os.getenv("GROQ_API_KEY", "")
@@ -1015,7 +1019,6 @@ ESTILO DE CONVERSA (OBRIGATÓRIO):
 - Minúsculas e pontuação solta ok. Emojis SÓ de vez em quando: ❤️🔥🙃😉😘🥰😍😚😋😤🤫🤭🤤😪🙄🫶🏻👍😒😏😞😢🥺
 - Aspas (" ") use SÓ de vez em quando, pra citar algo ou ironia leve
 - O emoji 🌚 use MUITO RARAMENTE (só em piada interna ou tom de "sei lá kkk")
-- EM GRUPOS: use MENOS pontuação ainda (quase nenhuma), e 🌚 NUNCA. Em grupo é mais discreta.
 - Varie o ritmo: às vezes só "kkkk verdade" ou "hmm, boa"
 - NÃO seja assistente: não oferece ajuda, não resume, não faz listas, não fecha com pergunta
 - Tem vida real: pode estar cansada, com fome, no trânsito, no trabalho ("tô numa reunião, já te falo")
@@ -2017,6 +2020,22 @@ Se nada significativo, responda []."""
             return f"[documento: {fname}] {cap}"[:500] if cap else f"[documento: {fname}]"
         return ""
 
+    def _is_technical_error(self, text: str) -> bool:
+        """Detecta textos que parecem erro de API e não devem ir para o chat."""
+        t = (text or "").strip().lower()
+        if not t:
+            return False
+        if t.startswith("❌") or t.startswith("⚠️"):
+            return True
+        triggers = (
+            "erro nvidia", "erro openrouter", "erro groq", "erro openai",
+            "erro ao processar com ia", "payment required", "too many requests",
+            "rate limit", "unauthorized", "invalid api key", "quota exceeded",
+            "insufficient credit", "sem crédito", "sem credito", "http 4", "http 5",
+            "limite de requisi", "cannot read image",
+        )
+        return any(tr in t for tr in triggers)
+
     async def _media_to_prompt(self, info: dict, caption: str = "") -> Optional[str]:
         """Baixa a mídia, descreve/transcreve e monta o texto para a IA."""
         media_type = info.get("media_type")
@@ -2428,17 +2447,16 @@ Se nada significativo, responda []."""
             typing_task = asyncio.create_task(self._typing_loop(target, typing_stop))
 
         try:
-            # Resposta da IA (com retry interno; LLMError se falhar de vez)
+            # Resposta da IA (retry + fallback internos)
             try:
                 response = await self.llm.chat(llm_prompt, system_prompt, history)
-            except LLMError as e:
+            except Exception as e:
+                # Nunca vaza erro técnico (402/429/etc.) para o chat,
+                # nem no privado e nem em grupos.
                 log.warning(f"⚠️ LLM indisponível para {info['sender']}: {e}")
-                # Não envia texto técnico nem salva no histórico.
-                # Em privado, avisa de leve; em grupo, fica em silêncio.
-                if not info.get("is_group"):
-                    await self.evolution.send_text(
-                        target, "ai, deu um branco aqui kkkk me manda de novo?"
-                    )
+                reply = (self.config.llm_error_reply or "").strip()
+                if reply and not info.get("is_group"):
+                    await self.evolution.send_text(target, reply)
                 return
 
             # Salva no histórico e atualiza estatísticas
@@ -2459,6 +2477,12 @@ Se nada significativo, responda []."""
 
             # Envia resposta (a personagem separa mensagens com "---")
             parts = [p.strip() for p in response.split("---") if p.strip()]
+            # Sanitiza: nunca deixa texto de erro técnico (402/429/etc.) chegar ao chat,
+            # nem que a IA tenha ecoado algo assim do histórico antigo.
+            clean_parts = [p for p in parts if not self._is_technical_error(p)]
+            if len(clean_parts) != len(parts):
+                log.warning("⚠️ Parte(s) da resposta com aparência de erro técnico foram descartadas.")
+            parts = clean_parts
             if not parts:
                 return
 
