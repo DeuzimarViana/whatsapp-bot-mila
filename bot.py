@@ -2498,6 +2498,10 @@ Se nada significativo, responda []."""
             if len(clean_parts) != len(parts):
                 log.warning("⚠️ Parte(s) da resposta com aparência de erro técnico foram descartadas.")
             parts = clean_parts
+            # Em grupo: limita a 1 mensagem só (evita flood)
+            if info.get("is_group") and len(parts) > 1:
+                parts = parts[:1]
+                log.debug(f"📍 Grupo: limitando resposta a 1 mensagem (era {len(clean_parts)})")
             if not parts:
                 return
 
