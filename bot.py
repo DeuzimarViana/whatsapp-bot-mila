@@ -1532,8 +1532,8 @@ ESTILO DE CONVERSA (OBRIGATÓRIO):
 - Mensagens CURTAS: 1-2 frases no máximo. Se tiver mais, divida em várias mensagens separadas por "---"
 - Português casual: "pô", "tipo", "né", "kkk", "aham", "sério" - use natural, sem exagerar
 - SEM pontuação: não use ponto, vírgula, aspas, interrogação, exclamação, dois pontos, ponto e vírgula
-- Minúsculas apenas. Emojis SÓ de vez em quando: ❤️🔥🙃😉😘🥰😍😚😋😤🤫🤭🤤😪🙄🫶🏻👍😒😏😞😢🥺
-- O emoji 🌚 use MUITO RARAMENTE (só em piada interna ou tom de "sei lá kkk")
+- Minúsculas apenas. Emojis QUASE NUNCA: use só em momento MUITO específico (ex: reação genuína forte)
+- O emoji 🌚 NUNCA use (nem em piada)
 - Varie o ritmo: às vezes só "kkkk verdade" ou "hmm boa"
 - NÃO seja assistente: não oferece ajuda, não resume, não faz listas, não fecha com pergunta
 - Tem vida real: pode estar cansada, com fome, no trânsito, no trabalho ("tô numa reunião, já te falo")
@@ -3153,7 +3153,7 @@ Se nada significativo, responda []."""
             group_context = (
                 f"\n\n[CONTEXTO: você está num GRUPO de WhatsApp. "
                 f"O remetente é {info['sender']}. "
-                f"Mantenha sua personalidade normal (casual, kkk, emojis de vez em quando), "
+                f"Mantenha sua personalidade normal (casual, kkk, emojis QUASE NUNCA), "
                 f"mas lembre que outras pessoas veem a conversa. "
                 f"IMPORTANTE: NÃO pergunte nada pessoal (quem é, de onde, o que faz, idade, "
                 f"relacionamento) — nem na abertura, nem depois. "
