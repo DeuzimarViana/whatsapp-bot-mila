@@ -37,6 +37,16 @@ midia/index.json
 !midia/audios/.gitkeep
 !midia/stickers/.gitkeep
 
+# Mídia recebida e analisada (conteúdo privado)
+midia/received/*
+midia/received/index.json
+!midia/received/fotos/.gitkeep
+!midia/received/videos/.gitkeep
+!midia/received/audios/.gitkeep
+!midia/received/stickers/.gitkeep
+!midia/received/documentos/.gitkeep
+!midia/received/enquetes/.gitkeep
+
 # Mídia da persona (fotos/vídeos da Mila) - conteúdo privado
 midia/persona/fotos/*
 midia/persona/videos/*
