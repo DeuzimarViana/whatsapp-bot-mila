@@ -141,4 +141,6 @@ pip install -q -r requirements.txt
 
 # Inicia bot
 echo "🤖 Iniciando bot Python com $LLM_PROVIDER..."
-python bot.py
+python bot.py >> /tmp/opencode/bot-python.log 2>&1 &
+echo "📝 Logs do Python: tail -f /tmp/opencode/bot-python.log"
+echo "📝 Logs do Evolution: docker compose logs -f evolution-api"
