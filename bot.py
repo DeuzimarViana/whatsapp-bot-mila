@@ -125,7 +125,9 @@ class Config:
 
     # Digitação (presence "composing")
     typing_enabled: bool = os.getenv("BOT_TYPING", "true").lower() == "true"
-    typing_refresh: float = float(os.getenv("BOT_TYPING_REFRESH", "6"))
+    # Quanto tempo (segundos) a Evolution segura o "digitando..." por chamada.
+    # A API envia "paused" sozinha no fim do delay, então reafirmamos o status.
+    typing_hold: float = float(os.getenv("BOT_TYPING_HOLD", "20"))
 
     # Persona e mídia enviável
     persona_file: str = os.getenv("PERSONA_FILE", "")
@@ -521,17 +523,23 @@ class EvolutionClient:
         except httpx.HTTPError:
             return False
 
-    async def send_presence(self, remote_jid: str, presence: str = "composing") -> bool:
-        """Mostra 'digitando...' (composing) ou encerra (paused) no WhatsApp."""
+    async def send_presence(self, remote_jid: str, presence: str = "composing", delay_ms: int = 0) -> bool:
+        """Mostra 'digitando...' (composing) ou encerra (paused) no WhatsApp.
+
+        A Evolution API v2 exige o campo "number" (não "remoteJid") e SEMPRE
+        envia "paused" no fim do delay. Com delay 0 ela faz composing -> paused
+        quase instantâneo (nada aparece), por isso passamos um delay em ms.
+        """
         url = f"{self.base_url}/chat/sendPresence/{self.config.instance_name}"
-        # Evolution API v2 usa remoteJid para sendPresence
-        payload = {"remoteJid": remote_jid, "presence": presence, "delay": 0}
+        payload = {"number": remote_jid, "presence": presence, "delay": int(delay_ms)}
+        # A chamada só responde depois do delay; usa timeout proporcional
+        request_timeout = httpx.Timeout(max(30.0, delay_ms / 1000.0 + 15.0))
         try:
-            resp = await self.client.post(url, json=payload, headers=self.headers)
+            resp = await self.client.post(url, json=payload, headers=self.headers, timeout=request_timeout)
             resp.raise_for_status()
             return True
         except httpx.HTTPError as e:
-            log.debug(f"Falha ao enviar presença '{presence}': {e}")
+            log.warning(f"Falha ao enviar presença '{presence}': {e}")
             return False
 
     async def send_reaction(self, remote_jid: str, message_id: str, reaction: str = "❤️") -> bool:
@@ -2847,26 +2855,35 @@ Se nada significativo, responda []."""
 
     def _typing_delay(self, text: str) -> float:
         """Tempo de 'digitando' proporcional ao tamanho da mensagem.
-        Frases longas demoram mais para parecer natural.
+        Frases longas demoram bem mais para parecer natural.
         """
-        # Curva quadrática para frases muito longas demorarem proporcionalmente mais
         length = len(text)
         if length <= 100:
-            # Linear para mensagens normais
-            base = 0.8 + length / 30.0
+            # Linear para mensagens normais (100 chars ~ 4,8s)
+            base = 0.8 + length / 25.0
         else:
-            # Quadrática para mensagens longas (cresce mais rápido)
-            base = 0.8 + 100 / 30.0 + (length - 100) / 15.0
-        return max(1.2, min(base, 20.0))
+            # Frases grandes ganham um tempinho extra cada vez maior
+            base = 0.8 + 100 / 25.0 + (length - 100) / 12.0
+        return max(1.2, min(base, 40.0))
 
     async def _typing_loop(self, remote_jid: str, stop: asyncio.Event):
-        """Mantém o status 'digitando...' enquanto a resposta é preparada."""
+        """Mantém o status 'digitando...' enquanto a resposta é preparada.
+
+        A Evolution segura o 'composing' por `typing_hold` segundos e depois
+        envia "paused" sozinha, então reafirmamos o status em sequência até a
+        resposta ficar pronta (o 'paused' final é enviado fora daqui).
+        """
+        hold_ms = int(max(2.0, self.config.typing_hold) * 1000)
         while not stop.is_set():
-            await self.evolution.send_presence(remote_jid, "composing")
-            try:
-                await asyncio.wait_for(stop.wait(), timeout=self.config.typing_refresh)
-            except asyncio.TimeoutError:
-                pass
+            ok = await self.evolution.send_presence(remote_jid, "composing", hold_ms)
+            if stop.is_set():
+                break
+            if not ok:
+                # Erro na API: espera um pouco antes de tentar de novo
+                try:
+                    await asyncio.wait_for(stop.wait(), timeout=2.0)
+                except asyncio.TimeoutError:
+                    pass
 
     def _detect_media_request(self, text: str) -> Optional[str]:
         """Detecta pedidos de foto, vídeo, áudio ou figurinha."""
@@ -3354,10 +3371,13 @@ Se nada significativo, responda []."""
             # Encerra o "digitando..." mesmo em caso de erro
             if typing_stop is not None and typing_task is not None:
                 typing_stop.set()
+                # Cancela o loop ANTES do "paused" para ele não disparar um
+                # composing novo depois do paused (o que travaria o status)
+                typing_task.cancel()
                 try:
-                    await asyncio.wait_for(typing_task, timeout=3)
-                except (asyncio.TimeoutError, asyncio.CancelledError):
-                    typing_task.cancel()
+                    await asyncio.gather(typing_task, return_exceptions=True)
+                except Exception:
+                    pass
                 # Envia paused com o mesmo formato de JID
                 if info["is_group"] or info["remote_jid"].endswith("@lid"):
                     paused_target = info["remote_jid"]

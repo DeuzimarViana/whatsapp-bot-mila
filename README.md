@@ -192,7 +192,7 @@ Com `PERSONA_FILE` vazio, a Mila embutida no `bot.py` é usada.
 | `BOT_TRIGGER` | `!mila` | Gatilho para grupos/comandos. |
 | `BOT_IGNORE_GROUPS` | `true` | Ignora grupos por completo. |
 | `BOT_TYPING` | `true` | Mostra "digitando..." no WhatsApp. |
-| `BOT_TYPING_REFRESH` | `6` | Segundos entre cada renovação do "digitando...". |
+| `BOT_TYPING_HOLD` | `20` | Segundos que cada chamada segura o "digitando..." (reafirmado até a resposta ficar pronta). |
 | `PERSONA_FILE` | vazio | Prompt de personalidade externo (`personas/*.txt`). |
 | `MEDIA_DIR` | `midia` | Pasta com fotos/vídeos/áudios que ela pode enviar. |
 | `WEBHOOK_PORT` | `5000` | Porta local do webhook. |
