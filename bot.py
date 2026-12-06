@@ -2660,6 +2660,38 @@ Se nada significativo, responda []."""
         )
         return any(tr in t for tr in triggers)
 
+    def _sanitize_output(self, text: str, is_group: bool = False) -> str:
+        """Remove markdown, emojis excessivos e pontuação da resposta final."""
+        import re
+        t = text or ""
+        # 1. Remove markdown: **negrito**, *itálico*, __negrito__, _itálico_
+        t = re.sub(r"\*\*(.+?)\*\*", r"\1", t)           # **bold**
+        t = re.sub(r"__(.+?)__", r"\1", t)               # __bold__
+        t = re.sub(r"(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)", r"\1", t)  # *italic*
+        t = re.sub(r"(?<!_)_(?!_)(.+?)(?<!_)_(?!_)", r"\1", t)       # _italic_
+        t = re.sub(r"`(.+?)`", r"\1", t)                 # `code`
+        t = re.sub(r"```[\s\S]*?```", "", t)             # code blocks
+        # 2. Remove emojis (exceto ❤️ no privado que trata depois)
+        # Range amplo cobre a maioria dos emojis, EXCLUINDO ❤️ (U+2764 U+FE0F)
+        emoji_pattern = r"[😀-🙏🌀-🗿🚀-🛿]+"
+        t = re.sub(emoji_pattern, "", t)
+        # Tratamento especial do ❤️ (coração vermelho)
+        if not is_group:
+            # Privado: permite ❤️ SÓ em msg curta (≤30 chars) e se for o único
+            if "❤️" in t:
+                hearts = t.count("❤️")
+                if hearts > 1 or len(t) > 30:
+                    t = t.replace("❤️", "")
+                # Se hearts==1 e len<=30: MANTÉM o ❤️ (caso raro "parabéns ❤️")
+        else:
+            # Grupo: remove TUDO, inclusive ❤️
+            t = t.replace("❤️", "")
+        # 3. Remove pontuação (regra da persona: SEM pontuação)
+        t = re.sub(r"[.,!?;:\"'`]+", "", t)
+        # 4. Normaliza espaços
+        t = re.sub(r"\s+", " ", t).strip()
+        return t
+
     async def _media_to_prompt(self, info: dict, caption: str = "") -> Optional[str]:
         """Baixa a mídia, descreve/transcreve e monta o texto para a IA."""
         media_type = info.get("media_type")
@@ -3277,6 +3309,9 @@ Se nada significativo, responda []."""
             if len(clean_parts) != len(parts):
                 log.warning("⚠️ Parte(s) da resposta com aparência de erro técnico foram descartadas.")
             parts = clean_parts
+            # Sanitiza formatação: remove markdown (negrito, itálico), emojis excessivos e pontuação
+            parts = [self._sanitize_output(p, is_group=info.get("is_group", False)) for p in parts]
+            parts = [p for p in parts if p.strip()]
             # Em grupo: limita a 1 mensagem só (evita flood)
             if info.get("is_group") and len(parts) > 1:
                 parts = parts[:1]
