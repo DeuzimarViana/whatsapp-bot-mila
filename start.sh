@@ -77,8 +77,34 @@ elif [ "$LLM_PROVIDER" = "openrouter" ]; then
     fi
     echo "📦 Modelo: ${OPENROUTER_MODEL:-openai/gpt-4o-mini}"
     echo "🔗 Base URL: ${OPENROUTER_BASE_URL:-https://openrouter.ai/api/v1}"
+elif [ "$LLM_PROVIDER" = "ollama" ]; then
+    # Ollama não precisa de API key, só verifica se o servidor responde
+    OLLAMA_URL="${OLLAMA_BASE_URL:-http://localhost:11434}"
+    echo "🔍 Verificando Ollama em $OLLAMA_URL..."
+    if ! curl -s -f "$OLLAMA_URL/api/tags" >/dev/null 2>&1; then
+        echo "❌ Ollama não responde em $OLLAMA_URL"
+        echo "   Inicie com: ollama serve"
+        echo "   Ou configure OLLAMA_BASE_URL no .env se estiver em outro host"
+        exit 1
+    fi
+    echo "✅ Ollama conectado"
+    echo "📦 Modelo texto: ${OLLAMA_MODEL:-llama3.1:8b}"
+    echo "👁️ Modelo visão: ${OLLAMA_VISION_MODEL:-llava:7b}"
+    # Auto-pull opcional
+    if [ "${OLLAMA_AUTO_PULL:-true}" = "true" ]; then
+        echo "📥 Verificando/baixando modelos..."
+        for model in "${OLLAMA_MODEL:-llama3.1:8b}" "${OLLAMA_VISION_MODEL:-llava:7b}"; do
+            if ! curl -s "$OLLAMA_URL/api/tags" | jq -e ".models[] | select(.name == \"$model\")" >/dev/null; then
+                echo "   Baixando $model..."
+                curl -s -X POST "$OLLAMA_URL/api/pull" -H "Content-Type: application/json" -d "{\"name\": \"$model\", \"stream\": false}" >/dev/null
+                echo "   ✅ $model pronto"
+            else
+                echo "   ✅ $model já existe"
+            fi
+        done
+    fi
 else
-    echo "❌ LLM_PROVIDER inválido: $LLM_PROVIDER (use 'groq', 'nvidia', 'openai' ou 'openrouter')"
+    echo "❌ LLM_PROVIDER inválido: $LLM_PROVIDER (use 'groq', 'nvidia', 'openai', 'openrouter' ou 'ollama')"
     exit 1
 fi
 

@@ -53,6 +53,7 @@ class LLMProvider(str, Enum):
     NVIDIA = "nvidia"
     OPENAI = "openai"
     OPENROUTER = "openrouter"
+    OLLAMA = "ollama"
 
 
 @dataclass
@@ -99,6 +100,15 @@ class Config:
     )
     openrouter_vision_model: str = os.getenv("OPENROUTER_VISION_MODEL", "")
 
+    # Ollama (modelos locais)
+    ollama_base_url: str = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
+    ollama_model: str = os.getenv("OLLAMA_MODEL", "llama3.1:8b")
+    ollama_vision_model: str = os.getenv("OLLAMA_VISION_MODEL", "llava:7b")
+    # Auto-pull do modelo se não existir (requer ollama rodando)
+    ollama_auto_pull: bool = os.getenv("OLLAMA_AUTO_PULL", "true").lower() == "true"
+    # Timeout para requests longos (modelos grandes podem demorar)
+    ollama_timeout: int = int(os.getenv("OLLAMA_TIMEOUT", "300"))
+
     # Whisper local (transcrição de áudio)
     whisper_model: str = os.getenv("WHISPER_MODEL", "small")
     whisper_device: str = os.getenv("WHISPER_DEVICE", "cpu")
@@ -122,6 +132,10 @@ class Config:
     group_mode: str = os.getenv("BOT_GROUP_MODE", "mention")
     # Máx mensagens por resposta no grupo (1 = evita flood; >1 = personalidade completa com "---")
     group_max_msgs: int = int(os.getenv("BOT_GROUP_MAX_MSGS", "3"))
+    # Reconhecer contatos do privado quando falam no grupo
+    group_recognition: bool = os.getenv("GROUP_RECOGNITION", "true").lower() == "true"
+    # Compartilhar fatos privados no grupo (dono sempre vê tudo)
+    group_share_private_facts: bool = os.getenv("GROUP_SHARE_PRIVATE_FACTS", "false").lower() == "true"
     # Número do dono (recebe notificações de novos contatos e pode pedir relatórios)
     owner_number: str = os.getenv("OWNER_NUMBER", "")
 
@@ -909,16 +923,130 @@ class OpenRouterClient(OpenAICompatibleClient):
         )
 
 
+class OllamaClient:
+    """Cliente para Ollama (modelos locais)."""
+
+    def __init__(self, config: Config):
+        self.config = config
+        self.base_url = config.ollama_base_url.rstrip("/")
+        self.model = config.ollama_model
+        self.vision_model = config.ollama_vision_model
+        self.name = "Ollama"
+        self._client = httpx.AsyncClient(
+            base_url=self.base_url,
+            headers={"Content-Type": "application/json"},
+            timeout=httpx.Timeout(config.ollama_timeout),
+        )
+        self._pulled_models: set[str] = set()
+
+    async def _ensure_model(self, model: str) -> bool:
+        """Verifica se modelo existe, se não e auto_pull=True, faz pull."""
+        if model in self._pulled_models:
+            return True
+        if not self.config.ollama_auto_pull:
+            return True
+        try:
+            # Lista modelos instalados
+            resp = await self._client.get("/api/tags")
+            resp.raise_for_status()
+            models = {m["name"] for m in resp.json().get("models", [])}
+            if model in models:
+                self._pulled_models.add(model)
+                return True
+            # Faz pull do modelo
+            log.info(f"📥 Baixando modelo Ollama: {model}...")
+            pull_resp = await self._client.post(
+                "/api/pull",
+                json={"name": model, "stream": False},
+                timeout=httpx.Timeout(self.config.ollama_timeout),
+            )
+            pull_resp.raise_for_status()
+            self._pulled_models.add(model)
+            log.info(f"✅ Modelo {model} baixado com sucesso")
+            return True
+        except httpx.HTTPError as e:
+            log.error(f"❌ Erro ao verificar/baixar modelo Ollama {model}: {e}")
+            return False
+
+    async def chat(
+        self,
+        user_message: str,
+        system_prompt: str = "",
+        history: Optional[list] = None,
+    ) -> str:
+        await self._ensure_model(self.model)
+
+        messages = []
+        if system_prompt:
+            messages.append({"role": "system", "content": system_prompt})
+        if history:
+            messages.extend(history)
+        messages.append({"role": "user", "content": user_message})
+
+        payload = {
+            "model": self.model,
+            "messages": messages,
+            "stream": False,
+            "options": {
+                "num_predict": self.config.llm_max_tokens,
+                "temperature": 0.7,
+            },
+        }
+
+        try:
+            resp = await self._client.post("/api/chat", json=payload)
+            resp.raise_for_status()
+            data = resp.json()
+            return data.get("message", {}).get("content", "").strip()
+        except httpx.HTTPError as e:
+            log.error(f"❌ Erro no Ollama chat: {e}")
+            raise LLMError(f"Ollama: {e}")
+
+    async def describe_images(self, images_b64: list[str], prompt: str = "") -> str:
+        """Descreve imagens usando modelo de visão do Ollama."""
+        await self._ensure_model(self.vision_model)
+
+        # Ollama vision usa formato diferente - uma imagem por request
+        # Para múltiplas, fazemos sequencial e concatenamos
+        descriptions = []
+        for img_b64 in images_b64:
+            payload = {
+                "model": self.vision_model,
+                "prompt": prompt or "Descreva esta imagem em detalhes.",
+                "images": [img_b64],
+                "stream": False,
+            }
+            try:
+                resp = await self._client.post("/api/generate", json=payload)
+                resp.raise_for_status()
+                data = resp.json()
+                descriptions.append(data.get("response", "").strip())
+            except httpx.HTTPError as e:
+                log.error(f"❌ Erro no Ollama vision: {e}")
+                descriptions.append("")
+
+        return "\n".join(d for d in descriptions if d)
+
+    async def close(self):
+        await self._client.aclose()
+
+
 class MediaProcessor:
-    """Processa mídia recebida: visão (VLM NVIDIA) e áudio (Whisper local)."""
+    """Processa mídia recebida: visão (VLM NVIDIA/OpenRouter/Ollama) e áudio (Whisper local)."""
 
     def __init__(self, config: Config):
         self.config = config
         self._whisper = None
         self._whisper_lock = asyncio.Lock()
 
-        # Visão: OpenRouter/OpenAI compatível se configurado; senão NVIDIA
-        if config.openrouter_vision_model and config.openrouter_api_key:
+        # Visão: Ollama (local) > OpenRouter > OpenAI/compatível > NVIDIA
+        if config.llm_provider == LLMProvider.OLLAMA:
+            # Usa Ollama para visão
+            self.vision_client = OllamaClient(config)
+            self.vision_model = config.ollama_vision_model
+            self.vision_name = "Ollama"
+            self._client = None  # não usa cliente HTTP padrão
+        elif config.openrouter_vision_model and config.openrouter_api_key:
             base_url = config.openrouter_base_url
             api_key = config.openrouter_api_key
             self.vision_model = config.openrouter_vision_model
@@ -934,17 +1062,24 @@ class MediaProcessor:
             self.vision_model = config.nvidia_vision_model
             self.vision_name = "NVIDIA"
 
-        self._client = httpx.AsyncClient(
-            base_url=base_url,
-            headers={
-                "Authorization": f"Bearer {api_key}",
-                "Content-Type": "application/json",
-            },
-            timeout=180.0,
-        )
+        if self.config.llm_provider != LLMProvider.OLLAMA:
+            self._client = httpx.AsyncClient(
+                base_url=base_url,
+                headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "Content-Type": "application/json",
+                },
+                timeout=180.0,
+            )
+        else:
+            self._client = None
+            self.vision_client = OllamaClient(config)
 
     async def close(self):
-        await self._client.aclose()
+        if self._client:
+            await self._client.aclose()
+        if hasattr(self, "vision_client") and self.vision_client:
+            await self.vision_client.close()
 
     @staticmethod
     def _tmp(suffix: str) -> str:
@@ -994,6 +1129,16 @@ class MediaProcessor:
         if not prepared:
             return ""
 
+        # Ollama usa cliente próprio
+        if self.config.llm_provider == LLMProvider.OLLAMA:
+            b64_images = [base64.b64encode(img).decode() for img in prepared]
+            try:
+                return await self.vision_client.describe_images(b64_images, prompt)
+            except Exception as e:
+                log.error(f"Erro na visão (Ollama): {e}")
+                return ""
+
+        # OpenAI-compatible (OpenRouter, OpenAI, NVIDIA)
         content = [{"type": "text", "text": prompt}]
         for img in prepared:
             b64 = base64.b64encode(img).decode()
@@ -1244,6 +1389,9 @@ def _create_llm_for_provider(config: Config, provider: LLMProvider):
         if not config.openrouter_api_key:
             raise ValueError("OPENROUTER_API_KEY não configurada")
         return OpenRouterClient(config)
+    if provider == LLMProvider.OLLAMA:
+        # Ollama não precisa de API key, só do servidor rodando
+        return OllamaClient(config)
     raise ValueError(f"Provider desconhecido: {provider}")
 
 
@@ -1665,6 +1813,7 @@ CONHECIMENTO DAS CONVERSAS (IMPORTANTE):
         return {
             "profile": {
                 "nome": None,
+                "nome_whatsapp": None,
                 "idade": None,
                 "cidade": None,
                 "trabalho": None,
@@ -1689,7 +1838,7 @@ CONHECIMENTO DAS CONVERSAS (IMPORTANTE):
 
     def _load_memory(self) -> dict:
         """Carrega memória v2 e migra automaticamente o formato antigo."""
-        memory = {"version": 2, "contacts": {}, "global": {"recent_events": [], "conversation_log": []}}
+        memory = {"version": 2, "contacts": {}, "global": {"recent_events": [], "conversation_log": []}, "aliases": {}}
         try:
             if not os.path.exists(self.memory_file):
                 return memory
@@ -1697,6 +1846,13 @@ CONHECIMENTO DAS CONVERSAS (IMPORTANTE):
                 data = json.load(f)
             if not isinstance(data, dict):
                 return memory
+
+            # Carrega aliases (lid <-> telefone) - só pares numéricos válidos
+            aliases_raw = data.get("aliases")
+            if isinstance(aliases_raw, dict):
+                for k, v in aliases_raw.items():
+                    if isinstance(k, str) and isinstance(v, str) and k.isdigit() and v.isdigit():
+                        memory["aliases"][k] = v
 
             raw = data.get("contacts") if isinstance(data.get("contacts"), dict) else data
             for number, value in raw.items():
@@ -1734,7 +1890,7 @@ CONHECIMENTO DAS CONVERSAS (IMPORTANTE):
                 memory["global"]["recent_events"] = global_data.get("recent_events", [])[-50:]
                 memory["global"]["conversation_log"] = global_data.get("conversation_log", [])[-100:]
 
-            log.info(f"🧠 Memória carregada: {len(memory['contacts'])} contato(s), {len(memory['global']['recent_events'])} eventos globais")
+            log.info(f"🧠 Memória carregada: {len(memory['contacts'])} contato(s), {len(memory['global']['recent_events'])} eventos globais, {len(memory['aliases'])} aliases")
         except Exception as e:
             log.error(f"Erro ao carregar memória: {e}")
         return memory
@@ -1805,6 +1961,86 @@ CONHECIMENTO DAS CONVERSAS (IMPORTANTE):
         contact["number"] = number
         return contact
 
+    def _person_key(self, number: str) -> str:
+        """
+        Resolve a chave canônica da pessoa usando aliases (telefone <-> lid).
+        Se houver registros nas duas formas, devolve o de mais mensagens (stats.total_messages).
+        Pessoa nova: prefere o telefone.
+        """
+        aliases = self.memory.get("aliases", {})
+        # Busca direta: se number é telefone, vê se tem lid; se é lid, vê se tem telefone
+        other = aliases.get(number)
+        candidates = [number]
+        if other:
+            candidates.append(other)
+        # Busca reversa: alguém tem este number como alias?
+        for k, v in aliases.items():
+            if v == number:
+                candidates.append(k)
+        # Remove duplicados
+        candidates = list(dict.fromkeys(candidates))
+        # Filtra só os que existem na memória
+        existing = [c for c in candidates if c in self.memory.get("contacts", {})]
+        if not existing:
+            # Nova pessoa: prefere telefone (não @lid)
+            if "@lid" in number:
+                # Tenta achar o telefone correspondente nos aliases
+                for k, v in aliases.items():
+                    if v == number and not k.endswith("@lid"):
+                        return k
+                # Se não achou, mantém o @lid mesmo
+                return number
+            return number
+        # Se só um existe, retorna ele
+        if len(existing) == 1:
+            return existing[0]
+        # Se há vários, escolhe o de mais mensagens
+        best = max(existing, key=lambda c: self.memory["contacts"][c].get("stats", {}).get("total_messages", 0))
+        return best
+
+    def _identify_sender(self, info: dict) -> tuple[Optional[str], Optional[str], int, bool]:
+        """
+        Identifica o remetente no grupo.
+        Retorna (nome, tom_ideal, total_msgs_privado, is_owner) ou (None, None, 0, False) se não reconhecido.
+        NUNCA cria registro novo - só busca existente via _person_key.
+        """
+        if not self.config.group_recognition:
+            return None, None, 0, False
+        if not info.get("is_group"):
+            return None, None, 0, False
+
+        sender_num = info.get("sender", "")
+        if not sender_num:
+            return None, None, 0, False
+
+        # Resolve a chave canônica (telefone ou lid)
+        person_key = self._person_key(sender_num)
+        contact = self.memory.get("contacts", {}).get(person_key)
+        if not isinstance(contact, dict):
+            return None, None, 0, False
+
+        prof = contact.get("profile", {})
+        # Nome: perfil.nome, senão pushName do WhatsApp, senão None
+        nome = prof.get("nome")
+        if not nome:
+            push_name = prof.get("nome_whatsapp")
+            if isinstance(push_name, str) and push_name.strip():
+                nome = push_name.strip()
+        if not nome:
+            return None, None, 0, False
+
+        tom_ideal = prof.get("tom_ideal")
+        total_msgs = contact.get("stats", {}).get("total_messages", 0)
+
+        # Verifica se é o dono
+        is_owner = False
+        if self.config.owner_number:
+            owner_key = self._person_key(self.config.owner_number)
+            if owner_key == person_key:
+                is_owner = True
+
+        return nome, tom_ideal, total_msgs, is_owner
+
     def _track_group_speaker(self, group_jid: str, sender: str):
         """Registra que alguém falou no grupo e limpa falantes antigos."""
         if not group_jid.endswith("@g.us"):
@@ -1838,31 +2074,7 @@ CONHECIMENTO DAS CONVERSAS (IMPORTANTE):
         now = datetime.now().astimezone()
         lines.append(f"AGORA: {weekdays[now.weekday()]}, {now.strftime('%d/%m/%Y %H:%M')}")
 
-        labels = {
-            "nome": "Nome",
-            "idade": "Idade",
-            "cidade": "Onde mora",
-            "trabalho": "Trabalho/estudos",
-            "relacionamento": "Relacionamento",
-            "familia": "Família",
-            "tom_ideal": "Como ele gosta de ser tratado",
-        }
-        facts = []
-        for key, label in labels.items():
-            val = prof.get(key)
-            if isinstance(val, str) and val.strip():
-                facts.append(f"- {label}: {val.strip()}")
-
-        list_labels = (
-            ("gostos", "Gosta de"),
-            ("nao_gosta", "Não gosta de"),
-            ("planos", "Planos"),
-            ("fatos_importantes", "Fatos importantes"),
-        )
-        for key, label in list_labels:
-            vals = [str(v).strip() for v in (prof.get(key) or []) if str(v).strip()]
-            if vals:
-                facts.append(f"- {label}: " + "; ".join(vals[-10:]))
+        facts = self._profile_facts(prof)
 
         if facts:
             lines.append("")
@@ -1916,7 +2128,34 @@ CONHECIMENTO DAS CONVERSAS (IMPORTANTE):
 
         return "\n".join(lines)
 
-    def _schedule_consolidation(self, number: str):
+    def _profile_facts(self, prof: dict) -> list[str]:
+        """Extrai fatos do perfil para injeção no prompt (helper reutilizável)."""
+        labels = {
+            "nome": "Nome",
+            "idade": "Idade",
+            "cidade": "Onde mora",
+            "trabalho": "Trabalho/estudos",
+            "relacionamento": "Relacionamento",
+            "familia": "Família",
+            "tom_ideal": "Como ele gosta de ser tratado",
+        }
+        facts = []
+        for key, label in labels.items():
+            val = prof.get(key)
+            if isinstance(val, str) and val.strip():
+                facts.append(f"- {label}: {val.strip()}")
+
+        list_labels = (
+            ("gostos", "Gosta de"),
+            ("nao_gosta", "Não gosta de"),
+            ("planos", "Planos"),
+            ("fatos_importantes", "Fatos importantes"),
+        )
+        for key, label in list_labels:
+            vals = [str(v).strip() for v in (prof.get(key) or []) if str(v).strip()]
+            if vals:
+                facts.append(f"- {label}: " + "; ".join(vals[-10:]))
+        return facts
         """Agenda a consolidação da memória em background (sem travar a resposta)."""
         if number in self._consolidating:
             return
@@ -2543,6 +2782,24 @@ Se nada significativo, responda []."""
             # Número limpo (só dígitos)
             number = remote_jid.split("@")[0]
 
+            # Push name (nome que aparece no WhatsApp)
+            push_name = msg.get("pushName") or ""
+
+            # Aliases: pares (lid, telefone) ANTES de trocar @lid pelo telefone
+            aliases = []
+            # remoteJid + remoteJidAlt
+            if remote_jid and remote_jid_alt:
+                r1 = remote_jid.split("@")[0]
+                r2 = remote_jid_alt.split("@")[0]
+                if r1 != r2 and r1.isdigit() and r2.isdigit():
+                    aliases.append((r1, r2))
+            # participant + participantAlt
+            if participant and participant_alt:
+                p1 = participant.split("@")[0]
+                p2 = participant_alt.split("@")[0]
+                if p1 != p2 and p1.isdigit() and p2.isdigit():
+                    aliases.append((p1, p2))
+
             return {
                 "number": number,
                 "remote_jid": remote_jid,
@@ -2553,6 +2810,8 @@ Se nada significativo, responda []."""
                 "media_type": media_type,
                 "file_name": file_name,
                 "view_once": is_view_once,
+                "push_name": push_name,
+                "aliases": aliases,
                 "quoted": {
                     "message": quoted_msg,
                     "stanza_id": quoted_stanza_id,
@@ -3057,6 +3316,23 @@ Se nada significativo, responda []."""
             log.info(f"🔎 Webhook ignorado (event={data.get('event')}, keys={list(data.keys())})")
             return
 
+        # Salva aliases (lid <-> telefone) se houver
+        for a, b in info.get("aliases", []):
+            if a not in self.memory.get("aliases", {}):
+                self.memory.setdefault("aliases", {})[a] = b
+            if b not in self.memory.get("aliases", {}):
+                self.memory.setdefault("aliases", {})[b] = a
+
+        # No privado: salva push_name no perfil se houver
+        if not info.get("is_group"):
+            push_name = info.get("push_name", "") or ""
+            if push_name:
+                person_key = self._person_key(info["number"])
+                contact = self._get_contact(person_key)
+                if not contact["profile"].get("nome_whatsapp"):
+                    contact["profile"]["nome_whatsapp"] = push_name
+                    self._save_memory()
+
         # Ignora mensagens já processadas (inclusive após reinícios)
         message_id = info.get("message_id") or ""
         now_ts = time.time()
@@ -3184,7 +3460,13 @@ Se nada significativo, responda []."""
                 )
 
         # Memória do contato: perfil + resumo + histórico recente
-        contact = self._get_contact(info["number"])
+        # No privado: usa _person_key para unificar telefone/@lid
+        # No grupo: o histórico do grupo continua no registro do grupo
+        if info.get("is_group"):
+            contact_key = info["remote_jid"]  # histórico do grupo fica no registro do grupo
+        else:
+            contact_key = self._person_key(info["number"])  # unifica telefone/@lid no privado
+        contact = self._get_contact(contact_key)
         history = [
             {"role": m["role"], "content": str(m.get("content", ""))}
             for m in contact["messages"][-self.memory_recent:]
@@ -3196,19 +3478,60 @@ Se nada significativo, responda []."""
         )
 
         # Contexto de grupo: avisa a IA que está num grupo (mesma personalidade do privado)
+        # Se reconhecer a pessoa do privado, injeta info de reconhecimento
+        reconhecido = False
+        nome = None
+        tom_ideal = None
+        total_msgs = 0
+        is_owner = False
         if info.get("is_group"):
-            group_context = (
-                f"\n\n[CONTEXTO: você está num GRUPO de WhatsApp. "
-                f"O remetente desta mensagem é {info['sender']}. "
-                f"Mantenha EXATAMENTE a mesma personalidade do privado: "
-                f"curta, direta, minúsculas, sem pontuação, emojis quase nunca, "
-                f"curiosidade leve, não oferece ajuda nem fecha com pergunta. "
-                f"A diferença: outras pessoas veem — evite perguntas íntimas "
-                f"(quem é, de onde, o que faz, idade, relacionamento) na abertura. "
-                f"Reaja ao assunto, comente, brinque, opine naturalmente. "
-                f"Se fizer sentido, use @{info['sender']} pra responder direto a ele.]"
-            )
-            system_prompt += group_context
+            if self.config.group_recognition:
+                nome, tom_ideal, total_msgs, is_owner = self._identify_sender(info)
+                reconhecido = nome is not None
+
+            if reconhecido:
+                push_name = info.get("push_name", "") or ""
+                group_context = (
+                    f"\n\n[QUEM ESTÁ FALANDO NO GRUPO: {nome} (número {info['sender']}). "
+                    f"Você JÁ CONHECE {nome}: já trocaram {total_msgs} mensagens no privado. "
+                    f"Trate pelo nome, com a mesma intimidade e o mesmo jeito de sempre"
+                )
+                if tom_ideal:
+                    group_context += f" (como gosta de ser tratado: {tom_ideal})"
+                group_context += (
+                    f". PRIVACIDADE: o que essa pessoa te contou no privado é só dela. "
+                    f"NÃO cite, não insinue e não confirme nada do privado aqui no grupo, "
+                    f"a menos que ELA mesma toque no assunto na frente de todos.]"
+                )
+                # Dono ou flag libera fatos privados
+                if is_owner or self.config.group_share_private_facts:
+                    prof = self.memory.get("contacts", {}).get(self._person_key(info["sender"]), {}).get("profile", {})
+                    facts = self._profile_facts(prof)
+                    if facts:
+                        group_context += "\n\n[FATOS DO PRIVADO (dono/flag liberou):\n" + "\n".join(facts) + "]"
+                system_prompt += group_context
+                # Prefixo para resposta: usa @menção se configurado
+                use_mention = self._should_use_mention(info["remote_jid"])
+                prefix = f"@{nome} " if use_mention else ""
+            else:
+                # Não reconhecido: usa sender normal
+                group_context = (
+                    f"\n\n[CONTEXTO: você está num GRUPO de WhatsApp. "
+                    f"O remetente desta mensagem é {info['sender']}. "
+                    f"Mantenha EXATAMENTE a mesma personalidade do privado: "
+                    f"curta, direta, minúsculas, sem pontuação, emojis quase nunca, "
+                    f"curiosidade leve, não oferece ajuda nem fecha com pergunta. "
+                    f"A diferença: outras pessoas veem — evite perguntas íntimas "
+                    f"(quem é, de onde, o que faz, idade, relacionamento) na abertura. "
+                    f"Reaja ao assunto, comente, brinque, opine naturalmente. "
+                    f"Se fizer sentido, use @{info['sender']} pra responder direto a ele.]"
+                )
+                system_prompt += group_context
+                use_mention = self._should_use_mention(info["remote_jid"])
+                prefix = f"@{info['sender']} " if use_mention else ""
+        else:
+            # Privado: usa prefixo vazio
+            prefix = ""
 
         # Busca e anexa conteúdo de links (só em grupo, pra não atrapalhar privado)
         link_context = ""
@@ -3272,7 +3595,12 @@ Se nada significativo, responda []."""
 
             # Salva no histórico e atualiza estatísticas
             now = datetime.now().astimezone().isoformat(timespec="seconds")
-            contact["messages"].append({"role": "user", "content": prompt, "ts": now})
+            # No grupo: salva a fala do usuário como "[Nome] texto" se reconhecido
+            if info.get("is_group") and reconhecido and nome:
+                user_content = f"[{nome}] {prompt}"
+            else:
+                user_content = prompt
+            contact["messages"].append({"role": "user", "content": user_content, "ts": now})
             contact["messages"].append({"role": "assistant", "content": response, "ts": now})
             del contact["messages"][:-self.memory_store]
             contact["stats"]["total_messages"] = int(
@@ -3287,8 +3615,12 @@ Se nada significativo, responda []."""
             threshold = self.memory_every
             if self.aggressive_learning:
                 threshold = max(2, threshold // 2)
+            # Consolidação usa a chave da pessoa no privado
+            consolidation_key = contact_key
+            if info.get("is_group") and not info.get("is_group"):
+                pass  # nunca acontece, mas mantém lógica
             if contact["pending"] >= threshold:
-                self._schedule_consolidation(info["number"])
+                self._schedule_consolidation(consolidation_key)
 
             # Aprende também em grupos se habilitado
             if self.learn_from_groups and info.get("is_group"):

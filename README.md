@@ -191,6 +191,10 @@ Com `PERSONA_FILE` vazio, a Mila embutida no `bot.py` é usada.
 | `BOT_NAME` | `Mila` | Nome usado em menções. |
 | `BOT_TRIGGER` | `!mila` | Gatilho para grupos/comandos. |
 | `BOT_IGNORE_GROUPS` | `true` | Ignora grupos por completo. |
+| `BOT_GROUP_MODE` | `mention` | Como responder em grupos: `mention` (só @/trigger/reply) ou `all` (tudo). |
+| `BOT_GROUP_MAX_MSGS` | `3` | Máx mensagens por resposta no grupo. |
+| `GROUP_RECOGNITION` | `true` | Reconhece contatos do privado no grupo (nome, intimidade, tom_ideal). |
+| `GROUP_SHARE_PRIVATE_FACTS` | `false` | Compartilha fatos privados no grupo (dono sempre vê tudo). |
 | `BOT_TYPING` | `true` | Mostra "digitando..." no WhatsApp. |
 | `BOT_TYPING_HOLD` | `20` | Segundos que cada chamada segura o "digitando..." (reafirmado até a resposta ficar pronta). |
 | `PERSONA_FILE` | vazio | Prompt de personalidade externo (`personas/*.txt`). |
@@ -253,6 +257,80 @@ vazio, o bot usa o modelo de visão da NVIDIA.
 > https://openrouter.ai/settings/credits ou use um modelo pago (ex.: `openai/gpt-4o-mini`)
 > ajustando `OPENROUTER_MODEL`. Modelos "reasoning" podem gastar os tokens em
 > raciocínio; prefira os que respondem direto (como os usados por padrão).
+
+### Ollama (modelos 100% locais)
+
+O **Ollama** roda modelos open-source (Llama, Qwen, Phi, Gemma, etc.) na sua máquina
+sem precisar de API key, internet ou custo por token.
+
+**Requisitos:**
+- Ollama instalado e rodando: `ollama serve` (porta padrão 11434)
+- Memória RAM suficiente pro modelo (ex.: 8 GB para Llama 3.1 8B, 16 GB para 70B)
+- Opcional: GPU para aceleração (CUDA/Metal/ROCm)
+
+**Configuração no `.env`:**
+```env
+LLM_PROVIDER=ollama
+OLLAMA_BASE_URL=http://localhost:11434   # ou IP do servidor Ollama
+OLLAMA_MODEL=llama3.1:8b                 # modelo de texto
+OLLAMA_VISION_MODEL=llava:7b             # modelo de visão (fotos/figurinhas)
+OLLAMA_AUTO_PULL=true                    # baixa auto se não existir
+OLLAMA_TIMEOUT=300                       # timeout maior pra modelos grandes
+```
+
+**Modelos recomendados (texto):**
+| Modelo | Tamanho | RAM mínima | Destaque |
+|--------|---------|------------|----------|
+| `llama3.1:8b` | 4.7 GB | 8 GB | Equilibrado, bom em PT-BR |
+| `llama3.1:70b` | 40 GB | 48 GB | Top quality, raciocínio forte |
+| `qwen2.5:7b` | 4.4 GB | 8 GB | Forte em código/PT-BR |
+| `qwen2.5:14b` | 8.2 GB | 16 GB | Melhor qualidade |
+| `phi3:14b` | 7.9 GB | 16 GB | Microsoft, bom raciocínio |
+| `gemma2:9b` | 5.5 GB | 10 GB | Google, eficiente |
+| `nemotron3:8b` | 4.7 GB | 8 GB | NVIDIA, otimizado |
+
+**Modelos de visão (fotos/figurinhas):**
+| Modelo | Tamanho | RAM mínima |
+|--------|---------|------------|
+| `llava:7b` | 4.7 GB | 8 GB |
+| `llava:13b` | 8 GB | 16 GB |
+| `llava:34b` | 20 GB | 32 GB |
+| `moondream` | 1.8 GB | 4 GB (rápido, leve) |
+
+**Instalação rápida:**
+```bash
+# Linux/macOS
+curl -fsSL https://ollama.com/install.sh | sh
+
+# Windows
+winget install Ollama.Ollama
+
+# Inicia servidor
+ollama serve
+
+# Baixa modelos (o bot faz auto com OLLAMA_AUTO_PULL=true)
+ollama pull llama3.1:8b
+ollama pull llava:7b
+```
+
+**Vantagens:**
+- ✅ Custo zero (roda no seu hardware)
+- ✅ Privacidade total (dados não saem da sua rede)
+- ✅ Sem rate limit, sem quota, sem API key
+- ✅ Funciona offline
+- ✅ Modelos de visão inclusos (llava)
+
+**Limitações:**
+- Precisa de hardware decente (RAM/GPU)
+- Modelos menores perdem qualidade vs GPT-4o/Claude
+- Primeira resposta demora se modelo não carregado (warm-up)
+
+**Dica:** Para produção 24/7, use `OLLAMA_KEEP_ALIVE=24h` no ambiente do Ollama
+(evita descarregar modelo entre requisições).
+
+---
+
+### Fallback automático entre providers
 
 ### Fallback automático (quando um modelo falha)
 

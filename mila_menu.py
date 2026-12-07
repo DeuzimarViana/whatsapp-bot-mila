@@ -376,6 +376,12 @@ def provider_connection(env: EnvFile, provider: str) -> tuple[str, str, str]:
             env.get("OPENROUTER_API_KEY", ""),
             env.get("OPENROUTER_MODEL", ""),
         )
+    if provider == "ollama":
+        return (
+            env.get("OLLAMA_BASE_URL", "http://localhost:11434"),
+            "ollama",  # Ollama não usa API key
+            env.get("OLLAMA_MODEL", ""),
+        )
     return (
         env.get("OPENAI_BASE_URL", "https://api.openai.com/v1"),
         env.get("OPENAI_API_KEY", ""),
@@ -635,6 +641,37 @@ def collect_provider_config(env: EnvFile, provider: str) -> dict[str, str]:
         test_url = values["OPENROUTER_BASE_URL"]
         test_model = values["OPENROUTER_MODEL"]
 
+    elif provider == "ollama":
+        print(f"\n{BOLD}Configuração Ollama (modelos locais){RESET}")
+        print(f"{DIM}Requer Ollama rodando: ollama serve{RESET}")
+        print(f"{DIM}Modelos sugeridos: llama3.1:8b, qwen2.5:7b, phi3:14b, gemma2:9b{RESET}")
+        print(f"{DIM}Visão: llava:7b, llava:13b, moondream{RESET}\n")
+        values["OLLAMA_BASE_URL"] = ask(
+            "Base URL", env.get("OLLAMA_BASE_URL", "http://localhost:11434")
+        )
+        # Testa conexão com Ollama
+        try:
+            urllib.request.urlopen(values["OLLAMA_BASE_URL"].rstrip("/") + "/api/tags", timeout=5)
+            ok("Ollama conectado!")
+        except Exception:
+            warn("Ollama não responde. Inicie com: ollama serve")
+        values["OLLAMA_MODEL"] = ask(
+            "Modelo de texto", env.get("OLLAMA_MODEL", "llama3.1:8b")
+        )
+        values["OLLAMA_VISION_MODEL"] = ask(
+            "Modelo de visão", env.get("OLLAMA_VISION_MODEL", "llava:7b")
+        )
+        values["OLLAMA_AUTO_PULL"] = ask(
+            "Auto-pull (baixar modelo se não existir)? (s/n)",
+            "s" if env.get("OLLAMA_AUTO_PULL", "true").lower() == "true" else "n"
+        )
+        values["OLLAMA_TIMEOUT"] = ask(
+            "Timeout (segundos)", env.get("OLLAMA_TIMEOUT", "300")
+        )
+        test_key = "ollama"  # dummy
+        test_url = values["OLLAMA_BASE_URL"]
+        test_model = values["OLLAMA_MODEL"]
+
     else:
         print(f"\n{BOLD}Configuração OpenAI / API compatível{RESET}")
         print(f"{DIM}Serve para OpenAI, Together, DeepSeek, Ollama etc.{RESET}")
@@ -672,29 +709,47 @@ def collect_provider_config(env: EnvFile, provider: str) -> dict[str, str]:
 
 
 def test_llm_api(base_url: str, api_key: str, model: str) -> bool:
-    if not api_key:
+    # Ollama usa endpoint /api/chat sem Bearer token
+    is_ollama = api_key == "ollama"
+    if not api_key and not is_ollama:
         fail("Chave vazia.")
         return False
-    url = base_url.rstrip("/") + "/chat/completions"
-    payload = {
-        "model": model,
-        "messages": [{"role": "user", "content": "Responda apenas: ok"}],
-        "max_tokens": 8,
-        "temperature": 0,
-    }
+
+    if is_ollama:
+        url = base_url.rstrip("/") + "/api/chat"
+        payload = {
+            "model": model,
+            "messages": [{"role": "user", "content": "Responda apenas: ok"}],
+            "stream": False,
+            "options": {"num_predict": 8, "temperature": 0},
+        }
+        headers = {"Content-Type": "application/json"}
+    else:
+        url = base_url.rstrip("/") + "/chat/completions"
+        payload = {
+            "model": model,
+            "messages": [{"role": "user", "content": "Responda apenas: ok"}],
+            "max_tokens": 8,
+            "temperature": 0,
+        }
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        }
+
     request = urllib.request.Request(
         url,
         data=json.dumps(payload).encode(),
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-        },
+        headers=headers,
         method="POST",
     )
     try:
         with urllib.request.urlopen(request, timeout=45) as response:
             data = json.loads(response.read().decode())
-        text = data["choices"][0]["message"].get("content", "")
+        if is_ollama:
+            text = data.get("message", {}).get("content", "")
+        else:
+            text = data["choices"][0]["message"].get("content", "")
         print(f"{DIM}Resposta do modelo: {text.strip()[:100]!r}{RESET}")
         return True
     except urllib.error.HTTPError as exc:
@@ -714,22 +769,23 @@ def configure_provider() -> None:
         print(f"Provider atual: {BOLD}{provider_label(current)}{RESET}\n")
         print(f"  {CYAN}1{RESET} · NVIDIA {DIM}(padrão do projeto){RESET}")
         print(f"  {CYAN}2{RESET} · Groq")
-        print(f"  {CYAN}3{RESET} · OpenAI / API compatível {DIM}(DeepSeek, Ollama...){RESET}")
+        print(f"  {CYAN}3{RESET} · OpenAI / API compatível {DIM}(DeepSeek, Together...){RESET}")
         print(f"  {CYAN}4{RESET} · OpenRouter {DIM}(vários modelos numa API só){RESET}")
-        print(f"  {CYAN}5{RESET} · Testar API atual")
-        print(f"  {CYAN}6{RESET} · Listar modelos do provider atual")
+        print(f"  {CYAN}5{RESET} · Ollama {DIM}(modelos 100% locais, grátis){RESET}")
+        print(f"  {CYAN}6{RESET} · Testar API atual")
+        print(f"  {CYAN}7{RESET} · Listar modelos do provider atual")
         print(f"  {CYAN}0{RESET} · Voltar")
         choice = ask("Escolha")
 
         if choice == "0":
             return
-        if choice == "5":
+        if choice == "6":
             base, key, model = provider_connection(env, current)
             if test_llm_api(base, key, model):
                 ok("API atual está funcionando.")
             pause()
             continue
-        if choice == "6":
+        if choice == "7":
             base, key, _ = provider_connection(env, current)
             if not key:
                 warn("Nenhuma API key configurada para o provider atual.")
@@ -739,12 +795,12 @@ def configure_provider() -> None:
             show_llm_models(base, key, filt.strip())
             pause()
             continue
-        if choice not in ("1", "2", "3", "4"):
+        if choice not in ("1", "2", "3", "4", "5"):
             fail("Opção inválida.")
             pause()
             continue
 
-        provider = {"1": "nvidia", "2": "groq", "3": "openai", "4": "openrouter"}[choice]
+        provider = {"1": "nvidia", "2": "groq", "3": "openai", "4": "openrouter", "5": "ollama"}[choice]
         values = collect_provider_config(env, provider)
         if not values:
             info("Configuração cancelada.")
