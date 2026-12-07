@@ -2171,6 +2171,22 @@ CONHECIMENTO DAS CONVERSAS (IMPORTANTE):
 
         asyncio.create_task(runner())
 
+    def _schedule_consolidation(self, number: str):
+        """Agenda a consolidação da memória em background (sem travar a resposta)."""
+        if number in self._consolidating:
+            return
+        self._consolidating.add(number)
+
+        async def runner():
+            try:
+                await self._consolidate(number)
+            except Exception as e:
+                log.error(f"Erro na consolidação de memória: {e}")
+            finally:
+                self._consolidating.discard(number)
+
+        asyncio.create_task(runner())
+
     async def _consolidate(self, number: str):
         """Resume mensagens antigas e extrai/atualiza o perfil do contato."""
         contact = self._get_contact(number)
