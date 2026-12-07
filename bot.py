@@ -121,7 +121,7 @@ class Config:
     # Como responder em grupos: "mention" = só @menção/!trigger/reply ao bot | "all" = responde tudo como no privado
     group_mode: str = os.getenv("BOT_GROUP_MODE", "mention")
     # Máx mensagens por resposta no grupo (1 = evita flood; >1 = personalidade completa com "---")
-    group_max_msgs: int = int(os.getenv("BOT_GROUP_MAX_MSGS", "1"))
+    group_max_msgs: int = int(os.getenv("BOT_GROUP_MAX_MSGS", "3"))
     # Número do dono (recebe notificações de novos contatos e pode pedir relatórios)
     owner_number: str = os.getenv("OWNER_NUMBER", "")
 
@@ -2678,16 +2678,12 @@ Se nada significativo, responda []."""
         emoji_pattern = r"[😀-🙏🌀-🗿🚀-🛿]+"
         t = re.sub(emoji_pattern, "", t)
         # Tratamento especial do ❤️ (coração vermelho)
-        if not is_group:
-            # Privado: permite ❤️ SÓ em msg curta (≤30 chars) e se for o único
-            if "❤️" in t:
-                hearts = t.count("❤️")
-                if hearts > 1 or len(t) > 30:
-                    t = t.replace("❤️", "")
-                # Se hearts==1 e len<=30: MANTÉM o ❤️ (caso raro "parabéns ❤️")
-        else:
-            # Grupo: remove TUDO, inclusive ❤️
-            t = t.replace("❤️", "")
+        # Tanto no privado quanto no grupo: permite ❤️ SÓ em msg curta (≤30 chars) e se for o único
+        if "❤️" in t:
+            hearts = t.count("❤️")
+            if hearts > 1 or len(t) > 30:
+                t = t.replace("❤️", "")
+            # Se hearts==1 e len<=30: MANTÉM o ❤️ (caso raro "parabéns ❤️")
         # 3. Remove pontuação (regra da persona: SEM pontuação)
         t = re.sub(r"[.,!?;:\"'`]+", "", t)
         # 4. Normaliza espaços
@@ -3207,9 +3203,9 @@ Se nada significativo, responda []."""
                 f"Mantenha EXATAMENTE a mesma personalidade do privado: "
                 f"curta, direta, minúsculas, sem pontuação, emojis quase nunca, "
                 f"curiosidade leve, não oferece ajuda nem fecha com pergunta. "
-                f"A diferença: outras pessoas veem — NÃO pergunte nada pessoal "
-                f"(quem é, de onde, o que faz, idade, relacionamento), "
-                f"não puxe assunto íntimo. Reaja ao que tá rolando, comente, brinque, opine. "
+                f"A diferença: outras pessoas veem — evite perguntas íntimas "
+                f"(quem é, de onde, o que faz, idade, relacionamento) na abertura. "
+                f"Reaja ao assunto, comente, brinque, opine naturalmente. "
                 f"Se fizer sentido, use @{info['sender']} pra responder direto a ele.]"
             )
             system_prompt += group_context
