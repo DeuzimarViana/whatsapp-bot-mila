@@ -120,6 +120,8 @@ class Config:
     ignore_groups: bool = os.getenv("BOT_IGNORE_GROUPS", "false").lower() == "true"
     # Como responder em grupos: "mention" = só @menção/!trigger/reply ao bot | "all" = responde tudo como no privado
     group_mode: str = os.getenv("BOT_GROUP_MODE", "mention")
+    # Máx mensagens por resposta no grupo (1 = evita flood; >1 = personalidade completa com "---")
+    group_max_msgs: int = int(os.getenv("BOT_GROUP_MAX_MSGS", "1"))
     # Número do dono (recebe notificações de novos contatos e pode pedir relatórios)
     owner_number: str = os.getenv("OWNER_NUMBER", "")
 
@@ -3197,18 +3199,18 @@ Se nada significativo, responda []."""
             f"{self.system_prompt}\n\n{memory_ctx}" if memory_ctx else self.system_prompt
         )
 
-        # Contexto de grupo: avisa a IA que está num grupo (mesma personalidade, mas ciente do contexto)
+        # Contexto de grupo: avisa a IA que está num grupo (mesma personalidade do privado)
         if info.get("is_group"):
             group_context = (
                 f"\n\n[CONTEXTO: você está num GRUPO de WhatsApp. "
-                f"O remetente é {info['sender']}. "
-                f"Mantenha sua personalidade normal (casual, kkk, emojis QUASE NUNCA), "
-                f"mas lembre que outras pessoas veem a conversa. "
-                f"IMPORTANTE: NÃO pergunte nada pessoal (quem é, de onde, o que faz, idade, "
-                f"relacionamento) — nem na abertura, nem depois. "
-                f"Só reage ao assunto, comenta, brinca, opina. "
-                f"Se alguém se apresentar espontaneamente, tudo bem, mas NÃO puxe isso. "
-                f"Se fizer sentido, use @{info['sender']} para responder direto a ele.]"
+                f"O remetente desta mensagem é {info['sender']}. "
+                f"Mantenha EXATAMENTE a mesma personalidade do privado: "
+                f"curta, direta, minúsculas, sem pontuação, emojis quase nunca, "
+                f"curiosidade leve, não oferece ajuda nem fecha com pergunta. "
+                f"A diferença: outras pessoas veem — NÃO pergunte nada pessoal "
+                f"(quem é, de onde, o que faz, idade, relacionamento), "
+                f"não puxe assunto íntimo. Reaja ao que tá rolando, comente, brinque, opine. "
+                f"Se fizer sentido, use @{info['sender']} pra responder direto a ele.]"
             )
             system_prompt += group_context
 
@@ -3312,10 +3314,10 @@ Se nada significativo, responda []."""
             # Sanitiza formatação: remove markdown (negrito, itálico), emojis excessivos e pontuação
             parts = [self._sanitize_output(p, is_group=info.get("is_group", False)) for p in parts]
             parts = [p for p in parts if p.strip()]
-            # Em grupo: limita a 1 mensagem só (evita flood)
-            if info.get("is_group") and len(parts) > 1:
-                parts = parts[:1]
-                log.debug(f"📍 Grupo: limitando resposta a 1 mensagem (era {len(clean_parts)})")
+            # Em grupo: limita mensagens (configurável, default 1 pra evitar flood)
+            if info.get("is_group") and len(parts) > self.config.group_max_msgs:
+                parts = parts[:self.config.group_max_msgs]
+                log.debug(f"📍 Grupo: limitando resposta a {self.config.group_max_msgs} mensagem(ns) (era {len(clean_parts)})")
             if not parts:
                 return
 
