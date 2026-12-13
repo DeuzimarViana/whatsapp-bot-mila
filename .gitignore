@@ -1,0 +1,62 @@
+# Segredos e configuração local
+.env
+.env.local
+.env.bak*
+.env.*.local
+!.env.example
+
+# Memória/conversas (dados privados)
+memory.json
+memory.json.tmp
+*.memory.json
+.seen_messages.json
+.seen_messages.json.tmp
+
+# Python
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Logs e temporários
+*.log
+/tmp/
+*.tmp
+
+# Mídia enviável (conteúdo privado)
+midia/fotos/*
+midia/videos/*
+midia/audios/*
+midia/stickers/*
+midia/index.json
+!midia/fotos/.gitkeep
+!midia/videos/.gitkeep
+!midia/audios/.gitkeep
+!midia/stickers/.gitkeep
+
+# Mídia recebida e analisada (conteúdo privado)
+midia/received/*
+midia/received/index.json
+!midia/received/fotos/.gitkeep
+!midia/received/videos/.gitkeep
+!midia/received/audios/.gitkeep
+!midia/received/stickers/.gitkeep
+!midia/received/documentos/.gitkeep
+!midia/received/enquetes/.gitkeep
+
+# Mídia da persona (fotos/vídeos da Mila) - conteúdo privado
+midia/persona/fotos/*
+midia/persona/videos/*
+midia/persona/audios/*
+!midia/persona/fotos/.gitkeep
+!midia/persona/videos/.gitkeep
+!midia/persona/audios/.gitkeep
+backups/
+
+# Editores e sistema
+.vscode/
+.idea/
+.DS_Store
