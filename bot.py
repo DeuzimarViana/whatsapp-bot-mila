@@ -716,6 +716,195 @@ class EvolutionClient:
                 log.error(f"   Response: {e.response.text[:300]}")
             return False
 
+    # ==================== GROUP MODERATION METHODS ====================
+
+    async def get_group_info(self, group_jid: str) -> Optional[dict]:
+        """Obtém informações do grupo."""
+        url = f"{self.base_url}/group/fetchGroupInfo/{self.config.instance_name}"
+        payload = {"groupJid": group_jid}
+        try:
+            resp = await self.client.post(url, json=payload, headers=self.headers)
+            resp.raise_for_status()
+            data = resp.json()
+            return data if isinstance(data, dict) else None
+        except httpx.HTTPError as e:
+            log.error(f"Erro ao obter info do grupo: {e}")
+            return None
+
+    async def get_group_participants(self, group_jid: str) -> list:
+        """Lista participantes do grupo."""
+        url = f"{self.base_url}/group/fetchGroupParticipants/{self.config.instance_name}"
+        payload = {"groupJid": group_jid}
+        try:
+            resp = await self.client.post(url, json=payload, headers=self.headers)
+            resp.raise_for_status()
+            data = resp.json()
+            if isinstance(data, dict) and "participants" in data:
+                return data["participants"]
+            return data if isinstance(data, list) else []
+        except httpx.HTTPError as e:
+            log.error(f"Erro ao obter participantes: {e}")
+            return []
+
+    async def update_group_participant(self, group_jid: str, participant_jid: str, action: str) -> bool:
+        """
+        Atualiza participante do grupo.
+        action: 'promote' (vira admin), 'demote' (remove admin), 'remove' (expulsa), 'add' (adiciona)
+        """
+        valid_actions = ['promote', 'demote', 'remove', 'add']
+        if action not in valid_actions:
+            log.error(f"Ação inválida: {action}. Use: {valid_actions}")
+            return False
+
+        url = f"{self.base_url}/group/updateGroupParticipant/{self.config.instance_name}"
+        payload = {
+            "groupJid": group_jid,
+            "participantJid": participant_jid,
+            "action": action
+        }
+        try:
+            resp = await self.client.post(url, json=payload, headers=self.headers)
+            resp.raise_for_status()
+            log.info(f"Participante {participant_jid} {action} no grupo {group_jid}")
+            return True
+        except httpx.HTTPError as e:
+            log.error(f"Erro ao {action} participante: {e}")
+            if hasattr(e, "response") and e.response is not None:
+                log.error(f"   Response: {e.response.text[:300]}")
+            return False
+
+    async def promote_to_admin(self, group_jid: str, participant_jid: str) -> bool:
+        """Promove participante a admin."""
+        return await self.update_group_participant(group_jid, participant_jid, "promote")
+
+    async def demote_from_admin(self, group_jid: str, participant_jid: str) -> bool:
+        """Remove admin do participante."""
+        return await self.update_group_participant(group_jid, participant_jid, "demote")
+
+    async def remove_participant(self, group_jid: str, participant_jid: str) -> bool:
+        """Remove/expulsa participante do grupo."""
+        return await self.update_group_participant(group_jid, participant_jid, "remove")
+
+    async def add_participant(self, group_jid: str, participant_jid: str) -> bool:
+        """Adiciona participante ao grupo."""
+        return await self.update_group_participant(group_jid, participant_jid, "add")
+
+    async def update_group_subject(self, group_jid: str, subject: str) -> bool:
+        """Altera nome do grupo."""
+        url = f"{self.base_url}/group/updateGroupSubject/{self.config.instance_name}"
+        payload = {"groupJid": group_jid, "subject": subject}
+        try:
+            resp = await self.client.post(url, json=payload, headers=self.headers)
+            resp.raise_for_status()
+            log.info(f"Nome do grupo alterado para: {subject}")
+            return True
+        except httpx.HTTPError as e:
+            log.error(f"Erro ao alterar nome do grupo: {e}")
+            return False
+
+    async def update_group_description(self, group_jid: str, description: str) -> bool:
+        """Altera descrição do grupo."""
+        url = f"{self.base_url}/group/updateGroupDescription/{self.config.instance_name}"
+        payload = {"groupJid": group_jid, "description": description}
+        try:
+            resp = await self.client.post(url, json=payload, headers=self.headers)
+            resp.raise_for_status()
+            log.info(f"Descrição do grupo atualizada")
+            return True
+        except httpx.HTTPError as e:
+            log.error(f"Erro ao alterar descrição: {e}")
+            return False
+
+    async def update_group_picture(self, group_jid: str, file_path: str) -> bool:
+        """Altera foto do grupo."""
+        path = Path(file_path)
+        try:
+            raw = path.read_bytes()
+        except OSError as e:
+            log.error(f"Erro ao ler imagem: {e}")
+            return False
+
+        max_bytes = 16 * 1024 * 1024
+        if len(raw) > max_bytes:
+            log.error(f"Imagem muito grande: {len(raw) / 1024 / 1024:.1f} MB (limite 16 MB)")
+            return False
+
+        media_b64 = base64.b64encode(raw).decode()
+        url = f"{self.base_url}/group/updateGroupPicture/{self.config.instance_name}"
+        payload = {
+            "groupJid": group_jid,
+            "picture": media_b64,
+            "fileName": path.name
+        }
+        try:
+            resp = await self.client.post(url, json=payload, headers=self.headers)
+            resp.raise_for_status()
+            log.info(f"Foto do grupo atualizada")
+            return True
+        except httpx.HTTPError as e:
+            log.error(f"Erro ao atualizar foto: {e}")
+            return False
+
+    async def toggle_group_lock(self, group_jid: str, lock: bool) -> bool:
+        """
+        Trava/destrava grupo (apenas admins enviam mensagens).
+        lock=True = apenas admins podem enviar
+        lock=False = todos podem enviar
+        """
+        url = f"{self.base_url}/group/toggleGroupLock/{self.config.instance_name}"
+        payload = {"groupJid": group_jid, "lock": lock}
+        try:
+            resp = await self.client.post(url, json=payload, headers=self.headers)
+            resp.raise_for_status()
+            log.info(f"Grupo {'travado' if lock else 'destravado'}")
+            return True
+        except httpx.HTTPError as e:
+            log.error(f"Erro ao travar/destrar grupo: {e}")
+            return False
+
+    async def get_group_invite_link(self, group_jid: str, reset: bool = False) -> Optional[str]:
+        """Obtém (ou reseta) link de convite do grupo."""
+        url = f"{self.base_url}/group/fetchGroupInviteLink/{self.config.instance_name}"
+        payload = {"groupJid": group_jid, "reset": reset}
+        try:
+            resp = await self.client.post(url, json=payload, headers=self.headers)
+            resp.raise_for_status()
+            data = resp.json()
+            return data.get("inviteLink") or data.get("link")
+        except httpx.HTTPError as e:
+            log.error(f"Erro ao obter link de convite: {e}")
+            return None
+
+    async def revoke_group_invite_link(self, group_jid: str) -> bool:
+        """Revoga link de convite atual."""
+        return await self.get_group_invite_link(group_jid, reset=True) is not None
+
+    async def delete_message_for_everyone(self, remote_jid: str, message_id: str, from_me: bool = True) -> bool:
+        """Apaga mensagem para todos (apenas se for admin ou mensagem própria)."""
+        url = f"{self.base_url}/chat/deleteMessageForEveryone/{self.config.instance_name}"
+        payload = {
+            "key": {
+                "remoteJid": remote_jid,
+                "fromMe": from_me,
+                "id": message_id
+            }
+        }
+        try:
+            resp = await self.client.delete(url, json=payload, headers=self.headers)
+            resp.raise_for_status()
+            log.info(f"Mensagem {message_id} apagada para todos")
+            return True
+        except httpx.HTTPError as e:
+            log.error(f"Erro ao apagar mensagem: {e}")
+            return False
+
+    async def set_group_announcement(self, group_jid: str, enabled: bool) -> bool:
+        """Habilita/desabilita modo anúncio (apenas admins enviam)."""
+        # Alias para toggle_group_lock
+        return await self.toggle_group_lock(group_jid, enabled)
+
+    # ==================== END GROUP MODERATION ====================
+
     async def close(self):
         await self.client.aclose()
 

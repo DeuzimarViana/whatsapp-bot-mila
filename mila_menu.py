@@ -2187,6 +2187,384 @@ def status_menu() -> None:
 
 
 # ---------------------------------------------------------------------------
+# Moderação de Grupos (Admin)
+# ---------------------------------------------------------------------------
+
+def group_moderation_menu() -> None:
+    """Menu de moderação de grupos - controle total como admin."""
+    env = get_env()
+    if not env.get("EVOLUTION_API_KEY") or env.get("EVOLUTION_API_KEY") == "troque-por-uma-chave-forte":
+        fail("Configure a EVOLUTION_API_KEY primeiro (Opção 1 → APIs).")
+        pause()
+        return
+
+    while True:
+        clear()
+        print(f"{BOLD}{PINK}🛡️ Moderação de Grupos (Admin){RESET}\n")
+        print(f"  {CYAN}1{RESET} · Listar grupos onde o bot está")
+        print(f"  {CYAN}2{RESET} · Ver info e participantes de um grupo")
+        print(f"  {CYAN}3{RESET} · Promover a admin")
+        print(f"  {CYAN}4{RESET} · Remover admin (rebaixar)")
+        print(f"  {CYAN}5{RESET} · Expulsar participante (kick/ban)")
+        print(f"  {CYAN}6{RESET} · Adicionar participante")
+        print(f"  {CYAN}7{RESET} · Alterar nome do grupo")
+        print(f"  {CYAN}8{RESET} · Alterar descrição do grupo")
+        print(f"  {CYAN}9{RESET} · Alterar foto do grupo")
+        print(f"  {CYAN}10{RESET} · Travar/Destrar grupo (só admins falam)")
+        print(f"  {CYAN}11{RESET} · Obter/Resetar link de convite")
+        print(f"  {CYAN}12{RESET} · Apagar mensagem para todos")
+        print(f"  {CYAN}13{RESET} · Modo anúncio (só admins falam)")
+        print(f"  {CYAN}0{RESET} · Voltar")
+        
+        choice = ask("Escolha")
+        
+        if choice == "0":
+            return
+        elif choice == "1":
+            list_groups()
+        elif choice == "2":
+            view_group_info()
+        elif choice == "3":
+            promote_admin()
+        elif choice == "4":
+            demote_admin()
+        elif choice == "5":
+            remove_participant()
+        elif choice == "6":
+            add_participant()
+        elif choice == "7":
+            change_group_subject()
+        elif choice == "8":
+            change_group_description()
+        elif choice == "9":
+            change_group_picture()
+        elif choice == "10":
+            toggle_group_lock()
+        elif choice == "11":
+            manage_invite_link()
+        elif choice == "12":
+            delete_message_everyone()
+        elif choice == "13":
+            toggle_announcement_mode()
+        else:
+            fail("Opção inválida.")
+            pause()
+
+
+async def run_group_action(coro):
+    """Executa uma corrotina de ação de grupo."""
+    try:
+        result = await coro
+        if result:
+            ok("Ação executada com sucesso!")
+        else:
+            fail("Falha ao executar ação.")
+    except Exception as e:
+        fail(f"Erro: {e}")
+    pause()
+
+
+def list_groups() -> None:
+    """Lista grupos onde o bot está."""
+    clear()
+    print(f"{BOLD}{PINK}📋 Grupos do Bot{RESET}\n")
+    try:
+        from bot import EvolutionClient, Config
+        import asyncio
+        config = Config()
+        evo = EvolutionClient(config)
+        
+        async def fetch():
+            # Usa fetchAllGroups da Evolution API
+            url = f"{config.server_url}/group/fetchAllGroups/{config.instance_name}"
+            resp = await evo.client.get(url, headers=evo.headers)
+            resp.raise_for_status()
+            return resp.json()
+        
+        groups = asyncio.run(fetch())
+        
+        if not groups:
+            info("Nenhum grupo encontrado.")
+        else:
+            for g in groups:
+                name = g.get("subject", "Sem nome")
+                jid = g.get("id", "?")
+                participants = g.get("participants", [])
+                admins = sum(1 for p in participants if p.get("admin"))
+                print(f"  📱 {name}")
+                print(f"     JID: {jid}")
+                print(f"     Participantes: {len(participants)} (Admins: {admins})")
+                print()
+    except Exception as e:
+        fail(f"Erro ao listar grupos: {e}")
+    pause()
+
+
+def view_group_info() -> None:
+    """Mostra info e participantes de um grupo."""
+    clear()
+    print(f"{BOLD}{PINK}🔍 Info do Grupo{RESET}\n")
+    group_jid = ask("JID do grupo (ex: 5511999999999-123456@g.us)")
+    if not group_jid:
+        return
+    
+    try:
+        from bot import EvolutionClient, Config
+        import asyncio
+        config = Config()
+        evo = EvolutionClient(config)
+        
+        async def fetch():
+            info = await evo.get_group_info(group_jid)
+            participants = await evo.get_group_participants(group_jid)
+            return info, participants
+        
+        info, participants = asyncio.run(fetch())
+        
+        if info:
+            print(f"  📱 Nome: {info.get('subject', '—')}")
+            print(f"  🆔 JID: {info.get('id', '—')}")
+            print(f"  👥 Participantes: {len(participants)}")
+            admins = [p for p in participants if p.get("admin")]
+            print(f"  👑 Admins: {len(admins)}")
+            print()
+            for p in participants[:20]:
+                role = "👑 " if p.get("admin") else "   "
+                print(f"  {role}{p.get('id', '?')}")
+            if len(participants) > 20:
+                print(f"  ... e mais {len(participants) - 20} participantes")
+        else:
+            fail("Grupo não encontrado.")
+    except Exception as e:
+        fail(f"Erro: {e}")
+    pause()
+
+
+def _get_jids(prompt: str) -> tuple:
+    """Helper para obter group_jid e participant_jid."""
+    group_jid = ask(f"{prompt} - JID do grupo (ex: 5511999999999-123456@g.us)")
+    if not group_jid:
+        return None, None
+    participant_jid = ask("JID do participante (ex: 5511999999999@s.whatsapp.net)")
+    if not participant_jid:
+        return None, None
+    return group_jid, participant_jid
+
+
+def promote_admin() -> None:
+    """Promove participante a admin."""
+    clear()
+    print(f"{BOLD}{PINK}⬆️ Promover a Admin{RESET}\n")
+    group_jid, participant_jid = _get_jids("Promover")
+    if not group_jid or not participant_jid:
+        return
+    
+    from bot import EvolutionClient, Config
+    import asyncio
+    config = Config()
+    evo = EvolutionClient(config)
+    asyncio.run(run_group_action(evo.promote_to_admin(group_jid, participant_jid)))
+
+
+def demote_admin() -> None:
+    """Remove admin do participante."""
+    clear()
+    print(f"{BOLD}{PINK}⬇️ Remover Admin (Rebaixar){RESET}\n")
+    group_jid, participant_jid = _get_jids("Rebaixar")
+    if not group_jid or not participant_jid:
+        return
+    
+    from bot import EvolutionClient, Config
+    import asyncio
+    config = Config()
+    evo = EvolutionClient(config)
+    asyncio.run(run_group_action(evo.demote_from_admin(group_jid, participant_jid)))
+
+
+def remove_participant() -> None:
+    """Expulsa participante do grupo."""
+    clear()
+    print(f"{BOLD}{PINK}👢 Expulsar Participante (Kick/Ban){RESET}\n")
+    group_jid, participant_jid = _get_jids("Expulsar")
+    if not group_jid or not participant_jid:
+        return
+    
+    if not confirm(f"Tem certeza que quer expulsar {participant_jid} do grupo {group_jid}?", default=False):
+        return
+    
+    from bot import EvolutionClient, Config
+    import asyncio
+    config = Config()
+    evo = EvolutionClient(config)
+    asyncio.run(run_group_action(evo.remove_participant(group_jid, participant_jid)))
+
+
+def add_participant() -> None:
+    """Adiciona participante ao grupo."""
+    clear()
+    print(f"{BOLD}{PINK}➕ Adicionar Participante{RESET}\n")
+    group_jid, participant_jid = _get_jids("Adicionar")
+    if not group_jid or not participant_jid:
+        return
+    
+    from bot import EvolutionClient, Config
+    import asyncio
+    config = Config()
+    evo = EvolutionClient(config)
+    asyncio.run(run_group_action(evo.add_participant(group_jid, participant_jid)))
+
+
+def change_group_subject() -> None:
+    """Altera nome do grupo."""
+    clear()
+    print(f"{BOLD}{PINK}📝 Alterar Nome do Grupo{RESET}\n")
+    group_jid = ask("JID do grupo (ex: 5511999999999-123456@g.us)")
+    if not group_jid:
+        return
+    subject = ask("Novo nome do grupo")
+    if not subject:
+        return
+    
+    from bot import EvolutionClient, Config
+    import asyncio
+    config = Config()
+    evo = EvolutionClient(config)
+    asyncio.run(run_group_action(evo.update_group_subject(group_jid, subject)))
+
+
+def change_group_description() -> None:
+    """Altera descrição do grupo."""
+    clear()
+    print(f"{BOLD}{PINK}📄 Alterar Descrição do Grupo{RESET}\n")
+    group_jid = ask("JID do grupo (ex: 5511999999999-123456@g.us)")
+    if not group_jid:
+        return
+    description = ask("Nova descrição")
+    if not description:
+        return
+    
+    from bot import EvolutionClient, Config
+    import asyncio
+    config = Config()
+    evo = EvolutionClient(config)
+    asyncio.run(run_group_action(evo.update_group_description(group_jid, description)))
+
+
+def change_group_picture() -> None:
+    """Altera foto do grupo."""
+    clear()
+    print(f"{BOLD}{PINK}🖼️ Alterar Foto do Grupo{RESET}\n")
+    group_jid = ask("JID do grupo (ex: 5511999999999-123456@g.us)")
+    if not group_jid:
+        return
+    photo_path = ask("Caminho da imagem (ex: midia/fotos/foto.jpg)")
+    if not photo_path:
+        return
+    
+    from bot import EvolutionClient, Config
+    import asyncio
+    config = Config()
+    evo = EvolutionClient(config)
+    asyncio.run(run_group_action(evo.update_group_picture(group_jid, photo_path)))
+
+
+def toggle_group_lock() -> None:
+    """Trava/Destrava grupo (só admins falam)."""
+    clear()
+    print(f"{BOLD}{PINK}🔒 Travar/Destrar Grupo{RESET}\n")
+    group_jid = ask("JID do grupo (ex: 5511999999999-123456@g.us)")
+    if not group_jid:
+        return
+    action = ask("Travar (apenas admins falam) ou Destravrar? (travar/destravrar)", "travar").lower()
+    lock = action in ("travar", "lock", "true", "1", "sim", "s")
+    
+    from bot import EvolutionClient, Config
+    import asyncio
+    config = Config()
+    evo = EvolutionClient(config)
+    asyncio.run(run_group_action(evo.toggle_group_lock(group_jid, lock)))
+
+
+def manage_invite_link() -> None:
+    """Obtém/Reseta link de convite."""
+    clear()
+    print(f"{BOLD}{PINK}🔗 Link de Convite{RESET}\n")
+    group_jid = ask("JID do grupo (ex: 5511999999999-123456@g.us)")
+    if not group_jid:
+        return
+    
+    print("  1 · Ver link atual")
+    print("  2 · Resetar link (revoga atual e cria novo)")
+    print("  0 · Voltar")
+    sub = ask("Escolha")
+    
+    if sub == "0":
+        return
+    
+    from bot import EvolutionClient, Config
+    import asyncio
+    config = Config()
+    evo = EvolutionClient(config)
+    
+    async def fetch():
+        if sub == "1":
+            link = await evo.get_group_invite_link(group_jid, reset=False)
+            if link:
+                print(f"\n🔗 Link de convite: {link}")
+            else:
+                fail("Link não encontrado.")
+        elif sub == "2":
+            if confirm("Isso vai revogar o link atual e gerar um novo. Continuar?", default=False):
+                link = await evo.get_group_invite_link(group_jid, reset=True)
+                if link:
+                    print(f"\n🔗 Novo link de convite: {link}")
+                else:
+                    fail("Falha ao resetar link.")
+    
+    asyncio.run(fetch())
+    pause()
+
+
+def delete_message_everyone() -> None:
+    """Apaga mensagem para todos."""
+    clear()
+    print(f"{BOLD}{PINK}🗑️ Apagar Mensagem para Todos{RESET}\n")
+    group_jid = ask("JID do grupo/chat (ex: 5511999999999-123456@g.us)")
+    if not group_jid:
+        return
+    message_id = ask("ID da mensagem")
+    if not message_id:
+        return
+    from_me = ask("A mensagem é sua (do bot)? (s/n)", "s").lower().startswith("s")
+    
+    if not confirm(f"Apagar mensagem {message_id} para todos?", default=False):
+        return
+    
+    from bot import EvolutionClient, Config
+    import asyncio
+    config = Config()
+    evo = EvolutionClient(config)
+    asyncio.run(run_group_action(evo.delete_message_for_everyone(group_jid, message_id, from_me)))
+
+
+def toggle_announcement_mode() -> None:
+    """Modo anúncio (só admins falam)."""
+    clear()
+    print(f"{BOLD}{PINK}📢 Modo Anúncio (Só Admins Falam){RESET}\n")
+    group_jid = ask("JID do grupo (ex: 5511999999999-123456@g.us)")
+    if not group_jid:
+        return
+    action = ask("Ativar ou desativar? (ativar/desativar)", "ativar").lower()
+    enabled = action in ("ativar", "on", "true", "1", "sim", "s")
+    
+    from bot import EvolutionClient, Config
+    import asyncio
+    config = Config()
+    evo = EvolutionClient(config)
+    asyncio.run(run_group_action(evo.set_group_announcement(group_jid, enabled)))
+
+
+# ---------------------------------------------------------------------------
 # Menu Principal
 # ---------------------------------------------------------------------------
 
@@ -2215,7 +2593,8 @@ def main_menu() -> None:
         print(f"  {CYAN}7{RESET} · 🎭 Personalidades")
         print(f"  {CYAN}8{RESET} · 📤 Mídia (fotos, vídeos, áudios)")
         print(f"  {CYAN}9{RESET} · ⚙️ Configuração do Bot")
-        print(f"  {CYAN}10{RESET} · ♻ Resetar Dados")
+        print(f"  {CYAN}10{RESET} · 🛡️ Moderação de Grupos (Admin)")
+        print(f"  {CYAN}11{RESET} · ♻ Resetar Dados")
         print(f"  {CYAN}0{RESET} · Sair")
         
         choice = ask("Escolha")
@@ -2244,6 +2623,8 @@ def main_menu() -> None:
         elif choice == "9":
             configure_bot()
         elif choice == "10":
+            group_moderation_menu()
+        elif choice == "11":
             reset_menu()
         else:
             fail("Opção inválida.")
