@@ -1722,7 +1722,8 @@ def configure_bot() -> None:
         print(f"  {CYAN}4{RESET} · Modo em grupos: {env.get('BOT_GROUP_MODE', 'mention').upper()}")
         print(f"  {CYAN}5{RESET} · --- Configurações de PRIVADO ---")
         print(f"  {CYAN}6{RESET} · --- Digitação (typing) ---")
-        print(f"  {CYAN}7{RESET} · Número do dono: {env.get('OWNER_NUMBER', 'não configurado')}")
+        print(f"  {CYAN}7{RESET} · --- Auto-reconhecimento (próprio número/foto) ---")
+        print(f"  {CYAN}8{RESET} · Número do dono: {env.get('OWNER_NUMBER', 'não configurado')}")
         print(f"  {CYAN}0{RESET} · Voltar")
         choice = ask("Escolha")
 
@@ -1829,7 +1830,32 @@ def configure_bot() -> None:
                     fail("Opção inválida.")
                 pause()
         
+        # --- SUBMENU: AUTO-RECONHECIMENTO ---
         elif choice == "7":
+            while True:
+                clear()
+                own_number = env.get('BOT_OWN_NUMBER', '')
+                own_photo = env.get('BOT_OWN_PHOTO', '')
+                print(f"{BOLD}{PINK}🤖 Auto-reconhecimento do Bot{RESET}\n")
+                print(f"  {CYAN}1{RESET} · Número próprio: {own_number if own_number else 'não configurado'}")
+                print(f"  {CYAN}2{RESET} · Foto de perfil: {own_photo if own_photo else 'não configurada'}")
+                print(f"  {CYAN}0{RESET} · Voltar")
+                sub = ask("Escolha")
+                if sub == "0":
+                    break
+                elif sub == "1":
+                    val = ask("Número do WhatsApp do bot (só dígitos, ex: 5511999999999)", own_number)
+                    env.set("BOT_OWN_NUMBER", val)
+                    ok(f"Número próprio: {val if val else 'removido'}")
+                elif sub == "2":
+                    val = ask("Caminho da foto (ex: midia/fotos/minha_foto.jpg)", own_photo)
+                    env.set("BOT_OWN_PHOTO", val)
+                    ok(f"Foto de perfil: {val if val else 'removida'}")
+                else:
+                    fail("Opção inválida.")
+                pause()
+        
+        elif choice == "8":
             env.set("OWNER_NUMBER", ask("Número do dono (só dígitos, ex: 5511999999999)", env.get("OWNER_NUMBER", "")))
             ok("Número do dono atualizado.")
         else:

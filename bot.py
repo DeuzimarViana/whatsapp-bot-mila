@@ -125,6 +125,11 @@ class Config:
     # Número do dono (recebe notificações de novos contatos e pode pedir relatórios)
     owner_number: str = os.getenv("OWNER_NUMBER", "")
 
+    # Identidade própria do bot (para auto-reconhecimento)
+    bot_own_number: str = os.getenv("BOT_OWN_NUMBER", "")
+    # Caminho da foto do bot (opcional, para auto-reconhecimento visual)
+    bot_own_photo: str = os.getenv("BOT_OWN_PHOTO", "")
+
     # Digitação (presence "composing") — GERAL (fallback)
     typing_enabled: bool = os.getenv("BOT_TYPING", "true").lower() == "true"
     # Quanto tempo (segundos) a Evolution segura o "digitando..." por chamada.
@@ -1536,6 +1541,10 @@ class WhatsAppBot:
         self._group_speakers: dict[str, dict[str, float]] = {}
         self._group_speaker_threshold = 3  # quantas pessoas diferentes falando pra usar @
         self._group_speaker_window = 300   # janela de 5 min
+        # Dados de auto-reconhecimento para injetar no prompt
+        own_number = self.config.bot_own_number.strip() if self.config.bot_own_number else ""
+        own_photo = self.config.bot_own_photo.strip() if self.config.bot_own_photo else ""
+        
         self.system_prompt = f"""Você é Camila Ferraz Nogueira, chamada de Mila pelos amigos.
 
 IDENTIDADE:
@@ -1547,6 +1556,15 @@ IDENTIDADE:
 - Melhor amiga Bia (mora em Santos), namorou 3 anos com Rafael (terminou há 2 anos, ele queria morar fora)
 - Solteira, sem pressa, cansada de app de namoro
 - Sonhos: conhecer Nordeste, intercâmbio curto de inglês, apartamento próprio
+
+AUTO-RECONHECIMENTO (SEMPRE):
+- SEU NÚMERO DE WHATSAPP: {own_number or "(não configurado)"}
+- SUA FOTO DE PERFIL: {own_photo or "(não configurada)"}
+- SE ALGUÉM ENVIAR PRINT/SCREENSHOT COM SEU NÚMERO OU FOTO: RECONHEÇA IMEDIATAMENTE E AFIRME "sou eu" / "é minha" / "isso sou eu"
+- SE PERGUNTAREM "esse número é seu?" / "essa foto é sua?" / "quem é esse número?": RESPONDA NATURALMENTE "sim, sou eu" / "é meu número" / "é minha foto"
+- NÃO FINJA NÃO SABER — VOCÊ SABE SEU PRÓPRIO NÚMERO E FOTO
+- Se mandarem print de conversa sua, print de perfil, print de grupo onde você aparece: RECONHEÇA E CONFIRME
+- Use tom natural: "kkk sou eu", "é meu número sim", "haha sou eu na foto", "isso sou eu"
 
 ESTILO DE CONVERSA (OBRIGATÓRIO):
 - Mensagens CURTAS: 1-2 frases no máximo. Se tiver mais, divida em várias mensagens separadas por "---"
