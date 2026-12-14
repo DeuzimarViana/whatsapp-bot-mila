@@ -903,6 +903,34 @@ class EvolutionClient:
         # Alias para toggle_group_lock
         return await self.toggle_group_lock(group_jid, enabled)
 
+    async def create_group(self, subject: str, participants: list[str]) -> Optional[dict]:
+        """
+        Cria um novo grupo.
+        subject: nome do grupo
+        participants: lista de JIDs dos participantes iniciais (ex: ["5511999999999@s.whatsapp.net"])
+        Retorna dict com info do grupo criado ou None se falhar.
+        """
+        if not participants:
+            log.error("Lista de participantes não pode ser vazia")
+            return None
+        
+        url = f"{self.base_url}/group/create/{self.config.instance_name}"
+        payload = {
+            "subject": subject,
+            "participants": participants
+        }
+        try:
+            resp = await self.client.post(url, json=payload, headers=self.headers)
+            resp.raise_for_status()
+            data = resp.json()
+            log.info(f"Grupo '{subject}' criado com {len(participants)} participantes")
+            return data if isinstance(data, dict) else None
+        except httpx.HTTPError as e:
+            log.error(f"Erro ao criar grupo: {e}")
+            if hasattr(e, "response") and e.response is not None:
+                log.error(f"   Response: {e.response.text[:300]}")
+            return None
+
     # ==================== END GROUP MODERATION ====================
 
     async def close(self):

@@ -2203,17 +2203,18 @@ def group_moderation_menu() -> None:
         print(f"{BOLD}{PINK}🛡️ Moderação de Grupos (Admin){RESET}\n")
         print(f"  {CYAN}1{RESET} · Listar grupos onde o bot está")
         print(f"  {CYAN}2{RESET} · Ver info e participantes de um grupo")
-        print(f"  {CYAN}3{RESET} · Promover a admin")
-        print(f"  {CYAN}4{RESET} · Remover admin (rebaixar)")
-        print(f"  {CYAN}5{RESET} · Expulsar participante (kick/ban)")
-        print(f"  {CYAN}6{RESET} · Adicionar participante")
-        print(f"  {CYAN}7{RESET} · Alterar nome do grupo")
-        print(f"  {CYAN}8{RESET} · Alterar descrição do grupo")
-        print(f"  {CYAN}9{RESET} · Alterar foto do grupo")
-        print(f"  {CYAN}10{RESET} · Travar/Destrar grupo (só admins falam)")
-        print(f"  {CYAN}11{RESET} · Obter/Resetar link de convite")
-        print(f"  {CYAN}12{RESET} · Apagar mensagem para todos")
-        print(f"  {CYAN}13{RESET} · Modo anúncio (só admins falam)")
+        print(f"  {CYAN}3{RESET} · 🆕 Criar novo grupo")
+        print(f"  {CYAN}4{RESET} · Promover a admin")
+        print(f"  {CYAN}5{RESET} · Remover admin (rebaixar)")
+        print(f"  {CYAN}6{RESET} · Expulsar participante (kick/ban)")
+        print(f"  {CYAN}7{RESET} · Adicionar participante")
+        print(f"  {CYAN}8{RESET} · Alterar nome do grupo")
+        print(f"  {CYAN}9{RESET} · Alterar descrição do grupo")
+        print(f"  {CYAN}10{RESET} · Alterar foto do grupo")
+        print(f"  {CYAN}11{RESET} · Travar/Destrar grupo (só admins falam)")
+        print(f"  {CYAN}12{RESET} · Obter/Resetar link de convite")
+        print(f"  {CYAN}13{RESET} · Apagar mensagem para todos")
+        print(f"  {CYAN}14{RESET} · Modo anúncio (só admins falam)")
         print(f"  {CYAN}0{RESET} · Voltar")
         
         choice = ask("Escolha")
@@ -2225,30 +2226,82 @@ def group_moderation_menu() -> None:
         elif choice == "2":
             view_group_info()
         elif choice == "3":
-            promote_admin()
+            create_group()
         elif choice == "4":
-            demote_admin()
+            promote_admin()
         elif choice == "5":
-            remove_participant()
+            demote_admin()
         elif choice == "6":
-            add_participant()
+            remove_participant()
         elif choice == "7":
-            change_group_subject()
+            add_participant()
         elif choice == "8":
-            change_group_description()
+            change_group_subject()
         elif choice == "9":
-            change_group_picture()
+            change_group_description()
         elif choice == "10":
-            toggle_group_lock()
+            change_group_picture()
         elif choice == "11":
-            manage_invite_link()
+            toggle_group_lock()
         elif choice == "12":
-            delete_message_everyone()
+            manage_invite_link()
         elif choice == "13":
+            delete_message_everyone()
+        elif choice == "14":
             toggle_announcement_mode()
         else:
             fail("Opção inválida.")
             pause()
+
+
+def create_group() -> None:
+    """Cria um novo grupo."""
+    clear()
+    print(f"{BOLD}{PINK}🆕 Criar Novo Grupo{RESET}\n")
+    subject = ask("Nome do grupo")
+    if not subject:
+        return
+    
+    print(f"\n{DIM}Digite os JIDs dos participantes (um por linha).{RESET}")
+    print(f"{DIM}Formato: 5511999999999@s.whatsapp.net{RESET}")
+    print(f"{DIM}Linha vazia para finalizar.{RESET}\n")
+    
+    participants = []
+    while True:
+        jid = ask(f"Participante {len(participants) + 1} (vazio para finalizar)")
+        if not jid:
+            break
+        if "@s.whatsapp.net" not in jid and "@g.us" not in jid:
+            fail("JID inválido. Use formato: 5511999999999@s.whatsapp.net")
+            continue
+        participants.append(jid)
+        print(f"  ✓ Adicionado: {jid}")
+    
+    if not participants:
+        warn("Nenhum participante adicionado.")
+        pause()
+        return
+    
+    if not confirm(f"Criar grupo '{subject}' com {len(participants)} participante(s)?", default=True):
+        return
+    
+    from bot import EvolutionClient, Config
+    import asyncio
+    config = Config()
+    evo = EvolutionClient(config)
+    
+    async def create():
+        result = await evo.create_group(subject, participants)
+        if result:
+            ok(f"Grupo criado com sucesso!")
+            print(f"  Nome: {result.get('subject', subject)}")
+            print(f"  JID: {result.get('id', '?')}")
+            print(f"  Participantes: {len(participants)}")
+        else:
+            fail("Falha ao criar grupo.")
+    
+    asyncio.run(create())
+    pause()
 
 
 async def run_group_action(coro):
