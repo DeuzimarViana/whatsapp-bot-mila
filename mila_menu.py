@@ -2187,11 +2187,19 @@ def status_menu() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Moderação de Grupos (Admin)
+# Grupos (API Evolution)
 # ---------------------------------------------------------------------------
 
 def group_moderation_menu() -> None:
-    """Menu de moderação de grupos - controle total como admin."""
+    """Menu de grupos - funcionalidades disponíveis via API.
+    
+    ⚠️ NOTA: A Evolution API v2.3.8 atual NÃO possui a maioria dos endpoints
+    de moderação (promover, expulsar, travar, link convite, etc.).
+    
+    Para moderação completa, use o PAINEL WEB:
+    🌐 http://localhost:8080/manager
+    Login: URL http://localhost:8080 + API Key do .env
+    """
     env = get_env()
     if not env.get("EVOLUTION_API_KEY") or env.get("EVOLUTION_API_KEY") == "troque-por-uma-chave-forte":
         fail("Configure a EVOLUTION_API_KEY primeiro (Opção 1 → APIs).")
@@ -2200,21 +2208,16 @@ def group_moderation_menu() -> None:
 
     while True:
         clear()
-        print(f"{BOLD}{PINK}🛡️ Moderação de Grupos (Admin){RESET}\n")
+        print(f"{BOLD}{PINK}🛡️ Grupos (API Evolution){RESET}\n")
+        print(f"{YELLOW}⚠️  A Evolution API v2.3.8 tem endpoints limitados.{RESET}")
+        print(f"{DIM}Para moderação completa (promover, expulsar, travar, link, etc.),{RESET}")
+        print(f"{DIM}use o PAINEL WEB: http://localhost:8080/manager{RESET}\n")
+        
         print(f"  {CYAN}1{RESET} · Listar grupos onde o bot está")
         print(f"  {CYAN}2{RESET} · Ver info e participantes de um grupo")
         print(f"  {CYAN}3{RESET} · 🆕 Criar novo grupo")
-        print(f"  {CYAN}4{RESET} · Promover a admin")
-        print(f"  {CYAN}5{RESET} · Remover admin (rebaixar)")
-        print(f"  {CYAN}6{RESET} · Expulsar participante (kick/ban)")
-        print(f"  {CYAN}7{RESET} · Adicionar participante")
-        print(f"  {CYAN}8{RESET} · Alterar nome do grupo")
-        print(f"  {CYAN}9{RESET} · Alterar descrição do grupo")
-        print(f"  {CYAN}10{RESET} · Alterar foto do grupo")
-        print(f"  {CYAN}11{RESET} · Travar/Destrar grupo (só admins falam)")
-        print(f"  {CYAN}12{RESET} · Obter/Resetar link de convite")
-        print(f"  {CYAN}13{RESET} · Apagar mensagem para todos")
-        print(f"  {CYAN}14{RESET} · Modo anúncio (só admins falam)")
+        print(f"  {CYAN}4{RESET} · Alterar nome do grupo (precisa ser admin)")
+        print(f"  {CYAN}5{RESET} · 🌐 Abrir Painel Web Evolution (moderação completa)")
         print(f"  {CYAN}0{RESET} · Voltar")
         
         choice = ask("Escolha")
@@ -2228,27 +2231,9 @@ def group_moderation_menu() -> None:
         elif choice == "3":
             create_group()
         elif choice == "4":
-            promote_admin()
-        elif choice == "5":
-            demote_admin()
-        elif choice == "6":
-            remove_participant()
-        elif choice == "7":
-            add_participant()
-        elif choice == "8":
             change_group_subject()
-        elif choice == "9":
-            change_group_description()
-        elif choice == "10":
-            change_group_picture()
-        elif choice == "11":
-            toggle_group_lock()
-        elif choice == "12":
-            manage_invite_link()
-        elif choice == "13":
-            delete_message_everyone()
-        elif choice == "14":
-            toggle_announcement_mode()
+        elif choice == "5":
+            open_web_panel()
         else:
             fail("Opção inválida.")
             pause()
@@ -2601,20 +2586,33 @@ def delete_message_everyone() -> None:
 
 
 def toggle_announcement_mode() -> None:
-    """Modo anúncio (só admins falam)."""
+    """Modo anúncio (só admins falam) - NÃO FUNCIONA na API atual."""
     clear()
     print(f"{BOLD}{PINK}📢 Modo Anúncio (Só Admins Falam){RESET}\n")
-    group_jid = ask("JID do grupo (ex: 5511999999999-123456@g.us)")
-    if not group_jid:
-        return
-    action = ask("Ativar ou desativar? (ativar/desativar)", "ativar").lower()
-    enabled = action in ("ativar", "on", "true", "1", "sim", "s")
-    
-    from bot import EvolutionClient, Config
-    import asyncio
-    config = Config()
-    evo = EvolutionClient(config)
-    asyncio.run(run_group_action(evo.set_group_announcement(group_jid, enabled)))
+    print(f"{YELLOW}⚠️  Endpoint não disponível na Evolution API v2.3.8{RESET}")
+    print(f"{DIM}Use o painel web: http://localhost:8080/manager{RESET}\n")
+    pause()
+
+
+def open_web_panel() -> None:
+    """Abre o painel web do Evolution API para moderação completa."""
+    clear()
+    print(f"{BOLD}{PINK}🌐 Painel Web Evolution API{RESET}\n")
+    print(f"Para moderação completa de grupos, use o painel web:\n")
+    print(f"  {CYAN}URL:{RESET} http://localhost:8080/manager")
+    print(f"  {CYAN}Login:{RESET} URL: http://localhost:8080")
+    print(f"  {CYAN}API Key:{RESET} (a mesma do .env)")
+    print(f"\n{DIM}No painel você pode:{RESET}")
+    print(f"  • Promover/rebaixar admins")
+    print(f"  • Expulsar/adicionar participantes")
+    print(f"  • Alterar nome, descrição, foto")
+    print(f"  • Travar/destravrar grupo (só admins falam)")
+    print(f"  • Gerenciar link de convite")
+    print(f"  • Modo anúncio (só admins)")
+    print(f"  • Apagar mensagens para todos")
+    print(f"  • Ver logs e status em tempo real")
+    print(f"\n{YELLOW}Dica:{RESET} O bot precisa ser admin no grupo para algumas ações.")
+    pause()
 
 
 # ---------------------------------------------------------------------------
